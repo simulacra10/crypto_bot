@@ -80,6 +80,20 @@ def _place_exit_orders(exchange: ccxt.binance, symbol: str,
     return result
 
 
+def _long_stop_for_trim(price: float, sell_side_stop: float) -> float:
+    """
+    Stop for the long that remains after a trim. The risk manager returns a
+    short-side stop (price + k*ATR) for a "sell"; reflect it below price to get
+    the long-side stop with the same regime-aware distance (price - k*ATR).
+    Returns 0 (no stop) if the input is unusable.
+    """
+    if price <= 0 or sell_side_stop <= 0:
+        return 0.0
+    distance = abs(sell_side_stop - price)
+    stop = price - distance
+    return round(stop, 2) if 0 < stop < price else 0.0
+
+
 def _amount_to_precision(exchange: ccxt.binance, symbol: str, qty: float) -> float:
     """
     Round an order quantity to the exchange's LOT_SIZE step for this symbol.
@@ -373,16 +387,23 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
                 "success": True, "amount_usd": filled_usd,
                 "btc_amount": filled_qty, "order": order,
             })
+            # The risk manager sizes stops for the ACTION, so a "sell" gets a
+            # short-side stop ABOVE price. On this long-only spot bot a sell
+            # is a trim, and what remains is still a long: its stop must sit
+            # BELOW price. Placing the short-side stop was rejected by Binance
+            # (stop would trigger immediately) right after _place_exit_orders
+            # had cancelled the old stop — leaving the remainder unprotected.
+            long_stop = _long_stop_for_trim(price, risk.stop_loss_price)
             logger.info(
-                "SELL %.6f %s for $%.2f @ $%.0f | SL=$%.0f",
-                filled_qty, base, filled_usd, price, risk.stop_loss_price,
+                "SELL %.6f %s for $%.2f @ $%.0f | SL(remaining long)=$%.0f",
+                filled_qty, base, filled_usd, price, long_stop,
             )
 
             # Protect the REMAINING long after the trim (prior holding − sold).
             remaining_qty = _amount_to_precision(exchange, symbol, max(0.0, portfolio["btc"] - filled_qty))
-            if risk.stop_loss_price > 0 and remaining_qty > 0:
+            if long_stop > 0 and remaining_qty > 0:
                 exit_orders = _place_exit_orders(
-                    exchange, symbol, remaining_qty, risk.stop_loss_price,
+                    exchange, symbol, remaining_qty, long_stop,
                 )
                 result["stop_order"] = exit_orders.get("stop_loss_order")
                 result["tp_order"] = exit_orders.get("take_profit_order")

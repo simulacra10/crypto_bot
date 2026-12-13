@@ -215,8 +215,11 @@ async def _check_take_profit(exchange, snap: dict) -> bool:
     # Reconcile tracked qty with the REAL balance — an exchange-side stop may
     # have closed the position without the bot observing it, leaving stale
     # cost-basis state. Sell only what's actually held; if it's gone, reset.
+    usdt_free = 0.0
     try:
-        actual = float(exchange.fetch_balance().get(base, {}).get("free", 0.0))
+        balance = exchange.fetch_balance()
+        actual = float(balance.get(base, {}).get("free", 0.0))
+        usdt_free = float(balance.get("USDT", {}).get("free", 0.0))
     except Exception:
         actual = pos["qty"]
     sell_qty = min(pos["qty"], actual)
@@ -224,6 +227,24 @@ async def _check_take_profit(exchange, snap: dict) -> bool:
         db.update_position(symbol, "sell", pos["qty"], 0.0)  # stale state → flat
         logger.info("Take-profit: tracked %s position gone from exchange — reset to flat", base)
         return False
+
+    # LIVE mode: a take-profit is a real market sell, so it needs the same
+    # Telegram approval as every other live trade. Before this it ran ahead
+    # of the approval step, contradicting "every live trade needs approval".
+    if not config.TESTNET:
+        approval_decision = {
+            "action": "sell", "trade_usd": round(sell_qty * price, 2),
+            "confidence": 1.0, "risk": "low", "signals": ["take_profit"],
+            "reason": (f"Take-profit: position +{gain_pct:.2f}% vs avg entry "
+                       f"${pos['avg_entry']:,.2f}"),
+        }
+        preview = {"planned_usd": round(sell_qty * price, 2), "planned_qty": sell_qty}
+        confirmed = await request_confirmation(
+            approval_decision, snap, {"usdt": usdt_free, "btc": sell_qty}, preview=preview,
+        )
+        if not confirmed:
+            logger.info("Take-profit rejected/expired by user — %s position kept.", base)
+            return False
 
     result = executor.take_profit_sell(exchange, symbol, sell_qty, pos["avg_entry"], price)
     await _check_execution_health(result, symbol)
@@ -491,17 +512,30 @@ def _confirmation_message(decision: dict, snap: dict, port: dict,
     else:
         exec_usd = decision["trade_usd"]
         exec_qty = exec_usd / price
+    # Every dynamic value goes through _esc: MarkdownV2 rejects an unescaped
+    # '.', '(', '+', '-' etc., and a price like "$12.34" always has one — so
+    # without escaping, Telegram refused every confirmation and no
+    # approval-gated live trade could ever be sent.
     signals = ", ".join(decision.get("signals", [])) or "—"
+    signals = signals.replace("\\", "\\\\").replace("`", "\\`")  # code-span rules
+    e = lambda v: _esc(str(v))
+    usd_txt   = e(f"${exec_usd:.2f}")
+    qty_txt   = e(f"({exec_qty:.6f} {base})")
+    price_txt = e(f"${price:,}")
+    conf_txt  = e(f"{decision.get('confidence', 0):.0%}")
+    fg_txt    = e(f"{snap.get('fear_greed', '?')}/100 ({snap.get('fear_greed_lbl', '?')})")
+    usdt_txt  = e(f"${port.get('usdt', 0):.2f}")
+    hold_txt  = e(f"{port.get('btc', 0):.6f}")
     return (
         f"⏳ *LIVE TRADE — CONFIRM BEFORE EXECUTION*\n\n"
-        f"Action:     *{decision['action'].upper()}*\n"
-        f"Amount:     *${exec_usd:.2f}*  ({exec_qty:.6f} {base})\n"
-        f"{base} price:  *${price:,}*\n"
-        f"Confidence: {decision['confidence']:.0%}  \\|  Risk: {decision['risk']}\n\n"
+        f"Action:     *{e(decision['action'].upper())}*\n"
+        f"Amount:     *{usd_txt}*  {qty_txt}\n"
+        f"{e(base)} price:  *{price_txt}*\n"
+        f"Confidence: {conf_txt}  \\|  Risk: {e(decision.get('risk', '?'))}\n\n"
         f"📊 Signals: `{signals}`\n"
-        f"💬 _{decision['reason']}_\n\n"
-        f"RSI {snap['rsi']}  \\|  F\\&G {snap['fear_greed']}/100 ({snap['fear_greed_lbl']})\n"
-        f"Portfolio: ${port['usdt']:.2f} USDT  +  {port['btc']:.6f} BTC\n\n"
+        f"💬 _{e(decision.get('reason', ''))}_\n\n"
+        f"RSI {e(snap.get('rsi', '?'))}  \\|  F\\&G {fg_txt}\n"
+        f"Portfolio: {usdt_txt} USDT  \\+  {hold_txt} {e(base)}\n\n"
         f"⏰ Auto\\-expires in 5 minutes"
     )
 
@@ -698,7 +732,7 @@ async def run_cycle():
             and snap.get("ichimoku_signal", "") == "inside_cloud_neutral"
         )
 
-        if is_sideways and not grid_dca.is_grid_active():
+        if config.GRID_ENABLED and is_sideways and not grid_dca.is_grid_active():
             grid_plan = grid_dca.compute_grid_plan(snap, port)
             if grid_plan.strategy != "none":
                 grid_result = grid_dca.execute_grid(exchange, grid_plan)

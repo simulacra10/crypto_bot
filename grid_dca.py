@@ -209,6 +209,16 @@ def execute_grid(exchange, plan: GridPlan) -> dict:
             if qty < min_qty:
                 continue
 
+            # Binance rejects orders under the min notional (-1013 NOTIONAL);
+            # skip them rather than submit guaranteed rejections.
+            min_cost = (exchange.markets.get(config.SYMBOL, {})
+                        .get("limits", {}).get("cost", {}).get("min")
+                        or config.EXCHANGE_MIN_NOTIONAL_FALLBACK)
+            if level.amount_usd < float(min_cost):
+                logger.info("Grid level $%.2f below exchange minimum $%.2f — skipped",
+                            level.amount_usd, float(min_cost))
+                continue
+
             order = exchange.create_limit_order(
                 config.SYMBOL,
                 side,

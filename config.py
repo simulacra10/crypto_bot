@@ -90,6 +90,14 @@ STOP_LOSS_PCT      = 0.09   # Pause bot if total portfolio drops 9%
 GATE_TRADE_MULT    = 3.0   # multiplier on risk-managed size when a gate fires
 MAX_GATE_TRADE_USD = 45.0  # absolute ceiling for gate trades
 
+# Grid/DCA limit orders (grid_dca.py) — OFF by default. Unsafe as built:
+# levels are $2.50–$3 (below Binance's $5 min notional, so they're rejected);
+# they bypass Telegram approval and the execution-health monitor; the order
+# list lives only in memory (orphaned on restart); every stop re-placement
+# cancels ALL open orders on the symbol, grid included; and resting grid
+# sells compete with the whole-position stop for the same balance.
+GRID_ENABLED = os.getenv("GRID_ENABLED", "false").lower() == "true"
+
 # Circuit breaker thresholds (Phase-1 risk improvements)
 DAILY_LOSS_HALT_PCT   = 0.03  # Pause for the day if portfolio drops 3% intraday
 WEEKLY_LOSS_HALT_PCT  = 0.06  # Halt if portfolio drops 6% from the ISO week's start
