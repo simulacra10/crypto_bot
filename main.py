@@ -562,26 +562,63 @@ def _confirmation_message(decision: dict, snap: dict, port: dict,
     )
 
 
-async def request_confirmation(decision: dict, snap: dict, port: dict,
-                               timeout: int = 300, preview: dict | None = None) -> bool:
+# Approval buttons → size multiplier applied to the executor's own sizing
+# (still clamped to the coin's limits by the executor). 0 = not approved.
+APPROVAL_SCALES = {"approve": 1.0, "half": 0.5, "double": 2.0, "reject": 0.0}
+_SCALE_LABEL = {0.5: "½×", 1.0: "1×", 2.0: "2×"}
+
+
+def _approval_keyboard(conf_id: str, preview: dict | None,
+                       size_options: dict[float, dict] | None) -> InlineKeyboardMarkup:
     """
-    Send a Telegram inline-button confirmation request.
-    Waits up to `timeout` seconds. Returns True if approved, False otherwise.
-    Only called when TESTNET=false. `preview` is the executor dry-run result,
-    used to show the true executed size.
+    ✅ Execute (1×) and ❌ Cancel, plus ½× / 2× buttons for each alternative
+    size whose dry run succeeded AND differs from 1× — after the coin's
+    limits, the exchange minimum and the allocation cap, ½× or 2× often comes
+    out the same as 1×, and a button that changes nothing is misleading.
+    """
+    base_usd = (preview or {}).get("planned_usd")
+    execute_lbl = f"✅ Execute ${base_usd:.2f}" if base_usd else "✅ Execute"
+    rows = []
+    alts, seen = [], {round(base_usd or 0, 2)}
+    for mult, action in ((0.5, "half"), (2.0, "double")):
+        p = (size_options or {}).get(mult)
+        if not p or not p.get("success"):
+            continue
+        usd = round(p.get("planned_usd") or 0, 2)
+        if usd <= 0 or usd in seen:
+            continue
+        seen.add(usd)
+        alts.append(InlineKeyboardButton(f"{_SCALE_LABEL[mult]} ${usd:.2f}",
+                                         callback_data=f"{action}_{conf_id}"))
+    if alts:
+        rows.append(alts)
+    rows.append([
+        InlineKeyboardButton(execute_lbl, callback_data=f"approve_{conf_id}"),
+        InlineKeyboardButton("❌ Cancel", callback_data=f"reject_{conf_id}"),
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+async def request_confirmation(decision: dict, snap: dict, port: dict,
+                               timeout: int = 300, preview: dict | None = None,
+                               size_options: dict[float, dict] | None = None) -> float:
+    """
+    Send a Telegram inline-button confirmation request and wait up to
+    `timeout` seconds. Returns the size multiplier you chose — 1.0 for
+    ✅ Execute, 0.5 / 2.0 for the size buttons — or 0.0 if rejected/expired
+    (so `if not await request_confirmation(...)` still means "not approved").
+    Only called when TESTNET=false. `preview` is the executor's 1× dry run;
+    `size_options` maps 0.5 / 2.0 to their dry runs, to offer size buttons.
     """
     conf_id = str(uuid_mod.uuid4())
     event   = asyncio.Event()
-    verdict = {"approved": False}
+    verdict = {"approved": False, "scale": 0.0}
     _pending[conf_id] = (event, verdict)
 
     db.save_pending_confirmation(conf_id, decision, snap, port)
 
     msg_text = _confirmation_message(decision, snap, port, preview=preview)
-    keyboard = InlineKeyboardMarkup([[
-        InlineKeyboardButton("✅ Execute",  callback_data=f"approve_{conf_id}"),
-        InlineKeyboardButton("❌ Cancel",   callback_data=f"reject_{conf_id}"),
-    ]])
+    keyboard = _approval_keyboard(conf_id, preview, size_options)
 
     sent = await tg_app.bot.send_message(
         chat_id=config.TELEGRAM_CHAT_ID,
@@ -592,15 +629,21 @@ async def request_confirmation(decision: dict, snap: dict, port: dict,
 
     try:
         await asyncio.wait_for(event.wait(), timeout=timeout)
-        approved = verdict["approved"]
-        suffix   = "\n\n✅ *Executing order\\.\\.\\.*" if approved else "\n\n❌ *Order cancelled*"
+        scale = verdict["scale"] if verdict["approved"] else 0.0
+        if scale:
+            chosen = (size_options or {}).get(scale) if scale != 1.0 else preview
+            usd = (chosen or {}).get("planned_usd")
+            what = _esc(f"{_SCALE_LABEL.get(scale, f'{scale}x')}" + (f" ${usd:.2f}" if usd else ""))
+            suffix = f"\n\n✅ *Executing {what}\\.\\.\\.*"
+        else:
+            suffix = "\n\n❌ *Order cancelled*"
         await tg_app.bot.edit_message_text(
             chat_id=config.TELEGRAM_CHAT_ID,
             message_id=sent.message_id,
             text=msg_text + suffix,
             parse_mode="MarkdownV2",
         )
-        return approved
+        return scale
 
     except asyncio.TimeoutError:
         db.update_confirmation_status(conf_id, "expired")
@@ -610,7 +653,7 @@ async def request_confirmation(decision: dict, snap: dict, port: dict,
             text=msg_text + "\n\n⏰ *Expired — trade skipped*",
             parse_mode="MarkdownV2",
         )
-        return False
+        return 0.0
 
     finally:
         _pending.pop(conf_id, None)
@@ -673,8 +716,11 @@ async def handle_callback(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
             pass
         return
 
+    if action not in APPROVAL_SCALES:
+        return
     event, verdict = _pending[conf_id]
-    verdict["approved"] = (action == "approve")
+    verdict["scale"] = APPROVAL_SCALES[action]
+    verdict["approved"] = verdict["scale"] > 0
     db.update_confirmation_status(
         conf_id, "approved" if verdict["approved"] else "rejected"
     )
@@ -959,8 +1005,16 @@ async def _run_asset_cycle(symbol: str, snap: dict | None = None) -> None:
                             base, preview.get("error"))
                 db.log_trade(preview, decision, snap)
                 return
-            confirmed = await request_confirmation(decision, snap, port, preview=preview)
-            if not confirmed:
+            # Dry-run ½× and 2× too, so the size buttons show exact amounts
+            # (after limits, minimums and caps) and only appear when they differ.
+            size_options = {}
+            for mult in (0.5, 2.0):
+                size_options[mult] = await asyncio.to_thread(
+                    executor.execute, exchange, decision, snap, port,
+                    size_scale=_sizing_scale * mult, dry_run=True)
+            user_scale = await request_confirmation(decision, snap, port, preview=preview,
+                                                    size_options=size_options)
+            if not user_scale:
                 logger.info("%s trade rejected/expired by user — skipping.", base)
                 db.log_trade(
                     {"action": decision["action"], "amount_usd": 0,
@@ -968,11 +1022,16 @@ async def _run_asset_cycle(symbol: str, snap: dict | None = None) -> None:
                     decision, snap,
                 )
                 return
+            decision["user_size_mult"] = float(user_scale)   # kept with the trade
+        else:
+            user_scale = 1.0
 
         # Execute (executor has its own code-level safety checks; the
-        # circuit-breaker sizing scale must reach the EXECUTED amount)
+        # circuit-breaker sizing scale — and the size you chose — must reach
+        # the EXECUTED amount)
         result = await asyncio.to_thread(
-            executor.execute, exchange, decision, snap, port, size_scale=_sizing_scale)
+            executor.execute, exchange, decision, snap, port,
+            size_scale=_sizing_scale * float(user_scale))
         if result.get("risk_data"):
             decision["risk_data"] = result["risk_data"]
         await _check_execution_health(result, symbol)

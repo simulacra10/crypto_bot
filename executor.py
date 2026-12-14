@@ -236,7 +236,8 @@ def _sized_amount(action: str, decision: dict, recommended_usd: float,
     """
     Final executed size from the risk-managed recommendation.
 
-    - size_scale: circuit-breaker multiplier (0.5 in drawdowns). Previously
+    - size_scale: circuit-breaker multiplier (0.5 in drawdowns) times the
+      size you chose at approval (½× / 1× / 2×). Previously
       main.py only scaled the advisory decision["trade_usd"], which execute()
       ignores — so drawdown halving never affected real orders.
     - Validated ML gate buys earn GATE_TRADE_MULT up to MAX_GATE_TRADE_USD
@@ -251,8 +252,13 @@ def _sized_amount(action: str, decision: dict, recommended_usd: float,
     amount = recommended_usd * size_scale
     gate = False
     if action == "buy" and decision.get("ml_buy_signal") and gate_allowed:
-        amount = min(amount * config.GATE_TRADE_MULT, config.MAX_GATE_TRADE_USD)
+        amount = amount * config.GATE_TRADE_MULT
         gate = True
+    # Ceiling AFTER every multiplier — size_scale can now exceed 1 (the
+    # approval prompt's 2× button), and that must never lift a trade past
+    # the coin's max (or the gate ceiling for a gate trade).
+    ceiling = config.MAX_GATE_TRADE_USD if gate else limits["max_trade_usd"]
+    amount = min(amount, ceiling)
     return max(limits["min_trade_usd"], round(amount, 2)), gate
 
 
