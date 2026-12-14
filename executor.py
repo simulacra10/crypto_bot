@@ -12,6 +12,7 @@ Code is the last line of defence — never blindly trust Claude's output.
 """
 import logging
 import math
+import threading
 import time
 import uuid
 
@@ -130,15 +131,22 @@ def _begin(symbol: str, side: str, guard, **fields) -> str:
     """Journal an operation before its first side effect; return its client
     id. Raises (and does nothing) if stopped or if the entry can't be saved."""
     _check(guard)
-    if side == "buy":
-        _check_nothing_owed(symbol)
-    cid = _client_id(side)
-    try:
-        JOURNAL.put(cid, {"symbol": symbol, "side": side, "ts": int(time.time()), **fields})
-    except Exception as exc:
-        raise JournalError(f"couldn't journal the {side} {symbol} order, so it wasn't "
-                           f"sent: {exc}") from exc
+    # Check and journal as one step: two buys of a coin at once (a cycle and
+    # a /buy) could otherwise both find nothing owed before either is written
+    with _BEGIN_LOCK:
+        if side == "buy":
+            _check_nothing_owed(symbol)
+        cid = _client_id(side)
+        try:
+            JOURNAL.put(cid, {"symbol": symbol, "side": side, "ts": int(time.time()),
+                              **fields})
+        except Exception as exc:
+            raise JournalError(f"couldn't journal the {side} {symbol} order, so it wasn't "
+                               f"sent: {exc}") from exc
     return cid
+
+
+_BEGIN_LOCK = threading.Lock()
 
 
 def _check_nothing_owed(symbol: str) -> None:
@@ -1141,6 +1149,112 @@ def _sized_amount(action: str, decision: dict, recommended_usd: float,
     return max(limits["min_trade_usd"], round(amount, 2)), gate
 
 
+def _core_buy(exchange, symbol: str, amount: float, price: float, risk, portfolio: dict,
+              guard, result: dict, **journal) -> None:
+    """Market-buy `amount` USD of `symbol` for the core book, then one bracket
+    over the WHOLE position (what was held + this fill). Fills in `result`."""
+    base = symbol.split("/")[0]
+    try:
+        result["submitted"] = True
+        # by quote amount: spends at most `amount` whatever the price does
+        filled_qty, filled_usd, order, cid = _market_buy(
+            exchange, symbol, amount, price, guard, book="core",
+            stop_price=risk.stop_loss_price or None, existing=portfolio["btc"], **journal)
+        result.update({
+            "success": True, "amount_usd": filled_usd,
+            "btc_amount": filled_qty, "order": order, "journal_id": cid,
+            "fill_price": filled_usd / filled_qty if filled_qty else price,
+        })
+        logger.info(
+            "BUY %.6f %s for $%.2f @ $%.0f | SL=$%.0f TP=$%.0f R:R=%.1f",
+            filled_qty, base, filled_usd, price,
+            risk.stop_loss_price, risk.take_profit_price, risk.risk_reward_ratio,
+        )
+
+        # Protect the WHOLE resulting position (prior holding + this fill),
+        # not just this trade's slice — one bracket covers everything.
+        if risk.stop_loss_price > 0:
+            cover = portfolio["btc"] + filled_qty
+            try:    # never ask the stop to cover more than is actually held
+                held = float((exchange.fetch_balance().get(base) or {}).get("total") or 0)
+                if held > 0:
+                    cover = min(cover, held)
+            except Exception as exc:
+                logger.debug("Balance check for %s stop failed: %s", symbol, exc)
+            total_qty = _amount_to_precision(exchange, symbol, cover)
+            _note_cover(cid, result, make_cover(total_qty, risk.stop_loss_price,
+                                                whole=True))
+            exit_orders = _place_exit_orders(
+                exchange, symbol, total_qty, risk.stop_loss_price,
+            )
+            result["stop_order"] = exit_orders.get("stop_loss_order")
+            result["tp_order"] = exit_orders.get("take_profit_order")
+            result["stop_protected"] = exit_orders.get("stop_protected", False)
+        result["protected"] = result.get("stop_protected", risk.stop_loss_price <= 0)
+
+    except Exception as e:
+        result["error"] = str(e)
+        if isinstance(e, NOT_SENT):
+            result["submitted"] = False
+        if isinstance(e, OrderOutcomeUnknown):
+            result["outcome_unknown"] = e.cid
+        logger.error("BUY failed: %s", e)
+
+
+def manual_buy(exchange, snapshot: dict, portfolio: dict, usd: float,
+               dry_run: bool = False, guard=None) -> dict:
+    """
+    /buy: market-buy `usd` of the snapshot's coin for the core book — the
+    amount YOU chose, so none of the strategy's sizing applies (risk-managed
+    size, the per-trade max, the no-edge and R:R refusals). Still enforced:
+    the exchange minimum, the USDT balance, this coin's allocation cap, and
+    a stop-loss: the position (old + new) gets the risk manager's ATR stop
+    and take-profit, like any core buy; a buy with no stop level is refused.
+
+    portfolio: {"usdt", "btc" (this coin held), "total_usd"} as for execute().
+    dry_run: every check, nothing sent — returns planned_usd / planned_qty.
+    """
+    symbol = snapshot["symbol"]
+    base = symbol.split("/")[0]
+    price = snapshot["price"]
+    limits = config.asset_limits(symbol)
+    risk = risk_manager.assess_trade("buy", 0.5, snapshot, portfolio)
+    amount = round(usd, 2)
+    result = {"action": "buy", "amount_usd": 0.0, "btc_amount": 0.0, "order": None,
+              "stop_order": None, "success": False, "error": None, "submitted": False,
+              "manual": True, "planned_usd": 0.0, "planned_qty": 0.0,
+              "stop_loss": risk.stop_loss_price, "take_profit": risk.take_profit_price}
+
+    def refuse(why: str) -> dict:
+        result["error"] = why
+        logger.info("Manual BUY %s refused: %s", base, why)
+        return result
+
+    min_notional = _min_notional(exchange, symbol)
+    if amount < min_notional:
+        return refuse(f"${amount:.2f} is below the {symbol} minimum of ${min_notional:.2f}")
+    if portfolio["usdt"] < amount + 1.0:
+        return refuse(f"not enough USDT: have ${portfolio['usdt']:.2f}, "
+                      f"need ${amount:.2f} + fee")
+    held_usd = portfolio["btc"] * price
+    total = portfolio.get("total_usd") or (portfolio["usdt"] + held_usd)
+    cap = limits["max_alloc_pct"]
+    if total <= 0 or (held_usd + amount) / total > cap:
+        room = max(0.0, cap * total - held_usd)
+        return refuse(f"{base} would be {(held_usd + amount) / total:.0%} of the portfolio "
+                      f"(max {cap:.0%}); at most ${room:.2f} more fits")
+    if not risk.stop_loss_price or risk.stop_loss_price <= 0 or risk.stop_loss_price >= price:
+        return refuse("no stop-loss level could be worked out, and a buy without one "
+                      "isn't placed")
+
+    qty = _amount_to_precision(exchange, symbol, amount / price)
+    if dry_run:
+        result.update(planned_usd=amount, planned_qty=qty, success=True)
+        return result
+    _core_buy(exchange, symbol, amount, price, risk, portfolio, guard, result, manual=True)
+    return result
+
+
 def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
             portfolio: dict, size_scale: float = 1.0, dry_run: bool = False,
             max_usd: float | None = None, guard=None) -> dict:
@@ -1259,50 +1373,7 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
             result.update({"planned_usd": amount, "planned_qty": btc_qty, "success": True})
             return result
 
-        try:
-            result["submitted"] = True
-            # by quote amount: spends at most `amount` whatever the price does
-            filled_qty, filled_usd, order, cid = _market_buy(
-                exchange, symbol, amount, price, guard, book="core",
-                stop_price=risk.stop_loss_price or None, existing=portfolio["btc"])
-            result.update({
-                "success": True, "amount_usd": filled_usd,
-                "btc_amount": filled_qty, "order": order, "journal_id": cid,
-            })
-            logger.info(
-                "BUY %.6f %s for $%.2f @ $%.0f | SL=$%.0f TP=$%.0f R:R=%.1f",
-                filled_qty, base, filled_usd, price,
-                risk.stop_loss_price, risk.take_profit_price, risk.risk_reward_ratio,
-            )
-
-            # Protect the WHOLE resulting position (prior holding + this fill),
-            # not just this trade's slice — one bracket covers everything.
-            if risk.stop_loss_price > 0:
-                cover = portfolio["btc"] + filled_qty
-                try:    # never ask the stop to cover more than is actually held
-                    held = float((exchange.fetch_balance().get(base) or {}).get("total") or 0)
-                    if held > 0:
-                        cover = min(cover, held)
-                except Exception as exc:
-                    logger.debug("Balance check for %s stop failed: %s", symbol, exc)
-                total_qty = _amount_to_precision(exchange, symbol, cover)
-                _note_cover(cid, result, make_cover(total_qty, risk.stop_loss_price,
-                                                    whole=True))
-                exit_orders = _place_exit_orders(
-                    exchange, symbol, total_qty, risk.stop_loss_price,
-                )
-                result["stop_order"] = exit_orders.get("stop_loss_order")
-                result["tp_order"] = exit_orders.get("take_profit_order")
-                result["stop_protected"] = exit_orders.get("stop_protected", False)
-            result["protected"] = result.get("stop_protected", risk.stop_loss_price <= 0)
-
-        except Exception as e:
-            result["error"] = str(e)
-            if isinstance(e, NOT_SENT):
-                result["submitted"] = False
-            if isinstance(e, OrderOutcomeUnknown):
-                result["outcome_unknown"] = e.cid
-            logger.error("BUY failed: %s", e)
+        _core_buy(exchange, symbol, amount, price, risk, portfolio, guard, result)
 
     elif action == "sell":
         if portfolio["btc"] <= 0:
