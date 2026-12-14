@@ -162,7 +162,7 @@ class OfferFlow(StoreCase):
         core = ss.core_view(full(usdt=100.0, btc_usd=100.0),
                             {"positions": {}, "realised_pnl": 0.0})      # core $200
         self.more = [
-            mock.patch.multiple(main, exchange=self.ex, _say=say,
+            mock.patch.multiple(main, exchange=self.ex, _say=say, bot_active=True,
                                 _check_execution_health=nothing, _core_portfolio=lambda: core),
             mock.patch.object(main.db, "log_event",
                               side_effect=lambda *a, **k: self.events.append(a)),
@@ -186,6 +186,14 @@ class OfferFlow(StoreCase):
     def run_offer(self):
         asyncio.run(main._offer_suggestion(report()))
         return sg.load()[-1]
+
+    def test_a_halt_since_the_suggestion_refuses_it(self):
+        with self.choose(1.0, then=lambda: setattr(main, "bot_active", False)), \
+             mock.patch.object(executor, "spec_buy") as buy:
+            rec = self.run_offer()
+        buy.assert_not_called()
+        self.assertEqual(rec["status"], "refused")
+        self.assertIn("stopped", self.said[-1])
 
     def test_take_it_buys_and_records(self):
         with self.choose(1.0):

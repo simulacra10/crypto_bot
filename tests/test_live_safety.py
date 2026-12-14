@@ -64,7 +64,7 @@ class FakeExchange:
         return f"{price:.2f}"
 
     def fetch_open_orders(self, symbol):
-        return [{"id": "old-stop"}]
+        return [{"id": "old-stop", "clientOrderId": "cbot-sl-old"}]
 
     def cancel_order(self, order_id, symbol):
         self.cancelled.append(order_id)
@@ -148,6 +148,8 @@ class TakeProfitNeedsApprovalInLive(unittest.TestCase):
             "take_profit_sell": main.executor.take_profit_sell,
             "request_confirmation": main.request_confirmation,
         }
+        self._bot_active = main.bot_active
+        main.bot_active = True       # a running bot; the stopped case has its own test
         self.sells: list[tuple] = []
         self.asked: list[dict] = []
 
@@ -169,6 +171,7 @@ class TakeProfitNeedsApprovalInLive(unittest.TestCase):
 
     def tearDown(self):
         config.TESTNET = self._orig.pop("TESTNET")
+        main.bot_active = self._bot_active
         main.request_confirmation = self._orig.pop("request_confirmation")
         main.executor.take_profit_sell = self._orig.pop("take_profit_sell")
         main.notify = self._orig.pop("notify")
@@ -177,9 +180,11 @@ class TakeProfitNeedsApprovalInLive(unittest.TestCase):
         main._exec_window = []
         main._exec_alerted = False
 
-    def _run(self, approve: bool) -> bool:
+    def _run(self, approve: bool, stop_meanwhile: bool = False) -> bool:
         async def fake_confirm(decision, snap, port, timeout=300, preview=None):
             self.asked.append({"decision": decision, "preview": preview})
+            if stop_meanwhile:
+                main.bot_active = False
             return approve
         main.request_confirmation = fake_confirm
 
@@ -194,6 +199,11 @@ class TakeProfitNeedsApprovalInLive(unittest.TestCase):
         self.assertFalse(self._run(approve=False))
         self.assertEqual(len(self.asked), 1)
         self.assertEqual(self.sells, [], "no sell without approval in LIVE mode")
+
+    def test_a_stop_while_you_decide_cancels_the_take_profit(self):
+        config.TESTNET = False
+        self.assertFalse(self._run(approve=True, stop_meanwhile=True))
+        self.assertEqual(self.sells, [])
 
     def test_live_approval_sells_the_previewed_qty(self):
         config.TESTNET = False

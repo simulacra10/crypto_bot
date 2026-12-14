@@ -11,6 +11,9 @@ Flow:
 Code is the last line of defence — never blindly trust Claude's output.
 """
 import logging
+import math
+import uuid
+
 import ccxt
 import config
 import ml_signal
@@ -19,10 +22,60 @@ import risk_settings
 
 logger = logging.getLogger(__name__)
 
+# Every resting order the bot places carries a client order id starting with
+# this tag, so it only ever cancels ITS OWN orders — never one you placed by
+# hand on Binance. Orders from before tagging existed are untagged: they
+# count as the bot's if they're older than ORDER_TAGGING_SINCE_MS, which main
+# sets at startup from bot_state (None = unknown → untagged orders are left
+# alone).
+ORDER_TAG = "cbot"
+ORDER_TAGGING_SINCE_MS: int | None = None
+
+
+def _client_id(kind: str) -> str:
+    """Binance newClientOrderId (≤ 36 chars, [A-Za-z0-9_-])."""
+    return f"{ORDER_TAG}-{kind}-{uuid.uuid4().hex[:20]}"
+
+
+def is_bot_order(order: dict) -> bool:
+    cid = str(order.get("clientOrderId")
+              or (order.get("info") or {}).get("clientOrderId") or "")
+    if cid.startswith(ORDER_TAG + "-"):
+        return True
+    ts = order.get("timestamp")
+    return (ORDER_TAGGING_SINCE_MS is not None and ts is not None
+            and int(ts) < ORDER_TAGGING_SINCE_MS)
+
+
+def _filled_qty(order: dict, requested: float) -> float:
+    """What an order actually filled. ccxt reports `filled` for Binance market
+    orders; only when it's missing is the requested qty assumed. A reported
+    0 stays 0 (the old `filled or qty` turned an unfilled order into a full one)."""
+    filled = order.get("filled") if isinstance(order, dict) else None
+    return float(requested if filled is None else filled)
+
+
+def _market_buy(exchange: ccxt.binance, symbol: str, usd: float, price: float) -> tuple:
+    """
+    Market-buy by QUOTE amount (Binance quoteOrderQty): spend at most `usd`
+    whatever the price does between the decision and the fill. Buying a base
+    quantity worked out from an earlier price could spend more than approved.
+    Returns (filled_qty, spent_usd, order). Raises if nothing filled.
+    """
+    cost = math.floor(usd * 100) / 100
+    order = exchange.create_market_buy_order_with_cost(symbol, cost)
+    filled = _filled_qty(order, cost / price if price > 0 else 0.0)
+    if filled <= 0:
+        raise RuntimeError(f"buy of ${cost:.2f} {symbol} did not fill "
+                           f"(status {order.get('status')})")
+    spent = float(order.get("cost") or filled * price)
+    return filled, spent, order
+
 
 def _cancel_open_orders(exchange: ccxt.binance, symbol: str) -> list[dict]:
     """
-    Cancel every open order on `symbol`; return the ones actually cancelled.
+    Cancel the BOT'S open orders on `symbol` (is_bot_order); return the ones
+    actually cancelled. Orders you placed yourself are left alone.
 
     Selling requires this first: our whole-position stop-loss LOCKS the coins
     it covers, so a market sell with it resting fails for insufficient
@@ -32,6 +85,10 @@ def _cancel_open_orders(exchange: ccxt.binance, symbol: str) -> list[dict]:
     cancelled = []
     try:
         for o in exchange.fetch_open_orders(symbol):
+            if not is_bot_order(o):
+                logger.info("Leaving %s order %s alone — not placed by the bot",
+                            symbol, o.get("id"))
+                continue
             try:
                 exchange.cancel_order(o["id"], symbol)
                 cancelled.append(o)
@@ -42,19 +99,27 @@ def _cancel_open_orders(exchange: ccxt.binance, symbol: str) -> list[dict]:
     return cancelled
 
 
-def _restore_orders(exchange: ccxt.binance, symbol: str, orders: list[dict]) -> bool:
+def _restore_orders(exchange: ccxt.binance, symbol: str, orders: list[dict],
+                    max_amount: float | None = None) -> bool:
     """
-    Re-place orders cancelled by _cancel_open_orders (after a failed sell), so
-    the position isn't left without its stop. Returns True if every order was
-    restored (or there was nothing to restore).
+    Re-place orders cancelled by _cancel_open_orders (after a failed or
+    partly filled sell), so the position isn't left without its stop.
+    max_amount caps each re-placed order (the coins still held). Returns True
+    if every order was restored (or there was nothing to restore).
     """
     ok = True
+    budget = max_amount            # shared across orders: never over-commit
     for o in orders:
         info = o.get("info") or {}
         order_type = info.get("type") or str(o.get("type") or "").upper()
-        amount = o.get("remaining") or o.get("amount")
+        amount = float(o.get("remaining") or o.get("amount") or 0)
+        if budget is not None:
+            amount = _amount_to_precision(exchange, symbol, min(amount, budget))
+            if amount <= 0:
+                continue
+            budget -= amount
         trigger = o.get("stopPrice") or o.get("triggerPrice") or info.get("stopPrice")
-        params = {"timeInForce": "GTC"}
+        params = {"timeInForce": "GTC", "newClientOrderId": _client_id("sl")}
         if trigger:
             params["stopPrice"] = trigger
         try:
@@ -74,7 +139,8 @@ def _place_exit_orders(exchange: ccxt.binance, symbol: str,
     """
     Place ONE protective stop-loss covering the whole position.
 
-    Existing open orders for the symbol are cancelled first. The bot buys
+    The bot's existing open orders for the symbol are cancelled first (yours
+    are left alone — see is_bot_order). The bot buys
     repeatedly without closing each position, so per-trade stops used to
     accumulate until Binance rejected new ones with MAX_NUM_ALGO_ORDERS —
     leaving fresh positions unprotected. Cancelling first keeps exactly one
@@ -114,6 +180,7 @@ def _place_exit_orders(exchange: ccxt.binance, symbol: str,
         else:
             sl_limit = _price_to_precision(exchange, symbol, stop_loss * (1 - limit_gap))
             params = {"stopPrice": trigger, "timeInForce": "GTC"}
+        params["newClientOrderId"] = _client_id("sl")
         result["stop_loss_order"] = exchange.create_order(
             symbol=symbol,
             type=stop_type,
@@ -188,12 +255,19 @@ def _min_notional(exchange: ccxt.binance, symbol: str) -> float:
 
 
 def spec_buy(exchange: ccxt.binance, symbol: str, usd: float, price: float,
-             stop_pct: float | None, stop_type: str | None) -> dict:
+             stop_pct: float | None, stop_type: str | None,
+             existing_qty: float = 0.0) -> dict:
     """
-    Speculative-sleeve buy: market-buy ~`usd` of `symbol`, then (optionally)
-    a stop `stop_pct` under the actual fill price. Sizing and every policy
-    check already happened in spec_sleeve.check_open and your approval —
-    this only enforces exchange limits.
+    Speculative-sleeve buy: market-buy `usd` worth of `symbol` (by quote
+    amount, so it never spends more), then (optionally) a stop `stop_pct`
+    under the actual fill price. Sizing and every policy check already
+    happened in spec_sleeve.check_open and your approval — this only
+    enforces exchange limits.
+
+    existing_qty: the sleeve's position already open in this coin. Placing
+    the new stop cancels the old one, so the new stop covers the WHOLE
+    position (old + new, capped at what's held) — it used to cover only the
+    new fill, leaving the earlier buy without a stop.
     """
     base = symbol.split("/")[0]
     result = {"action": "buy", "amount_usd": 0.0, "btc_amount": 0.0, "order": None,
@@ -205,15 +279,13 @@ def spec_buy(exchange: ccxt.binance, symbol: str, usd: float, price: float,
     if qty <= 0 or qty < min_qty:
         result["error"] = f"qty {qty} below {symbol} minimum {min_qty}"
         return result
-    if qty * price < _min_notional(exchange, symbol):
-        result["error"] = f"${qty * price:.2f} below {symbol} minimum notional"
+    if usd < _min_notional(exchange, symbol):
+        result["error"] = f"${usd:.2f} below {symbol} minimum notional"
         return result
 
     try:
         result["submitted"] = True
-        order = exchange.create_market_buy_order(symbol, qty)
-        filled = float(order.get("filled") or qty)
-        cost = float(order.get("cost") or filled * price)
+        filled, cost, order = _market_buy(exchange, symbol, usd, price)
         fill_price = cost / filled if filled else price
         result.update(success=True, amount_usd=cost, btc_amount=filled, order=order,
                       fill_price=fill_price)
@@ -224,11 +296,21 @@ def spec_buy(exchange: ccxt.binance, symbol: str, usd: float, price: float,
         return result
 
     if stop_pct is not None and stop_type:
-        stop_qty = _amount_to_precision(exchange, symbol, filled)
+        cover = filled + max(0.0, existing_qty)
+        if existing_qty > 0:
+            try:   # never ask the stop to cover more than is actually held
+                bal = exchange.fetch_balance()
+                held = float((bal.get(base) or {}).get("total") or 0)
+                if held > 0:
+                    cover = min(cover, held)
+            except Exception as exc:
+                logger.debug("Balance check for %s stop failed: %s", symbol, exc)
+        stop_qty = _amount_to_precision(exchange, symbol, cover)
         exits = _place_exit_orders(exchange, symbol, stop_qty, fill_price * (1 - stop_pct),
                                    stop_type=stop_type, limit_gap=config.SPEC_STOP_LIMIT_GAP)
         result["stop_order"] = exits.get("stop_loss_order")
         result["stop_protected"] = exits.get("stop_protected", False)
+        result["stop_qty"] = stop_qty
     else:
         result["stop_protected"] = True   # no stop was asked for — nothing missing
     return result
@@ -271,20 +353,45 @@ def take_profit_sell(exchange: ccxt.binance, symbol: str, qty: float,
     try:
         result["submitted"] = True
         order = exchange.create_market_sell_order(symbol, qty)
-        filled_qty = float(order.get("filled") or qty)
-        filled_usd = float(order.get("cost") or qty * price)
-        result.update({"success": True, "amount_usd": filled_usd,
-                       "btc_amount": filled_qty, "order": order})
-        gain = (price / avg_entry - 1) * 100 if avg_entry > 0 else 0.0
-        logger.info(
-            "TAKE-PROFIT: sold %.6f %s @ $%.0f (avg entry $%.0f, +%.2f%%) for $%.2f",
-            filled_qty, base, price, avg_entry, gain, filled_usd,
-        )
     except Exception as e:
         result["error"] = str(e)
         logger.error("Take-profit sell failed: %s", e)
         # Still holding the coins — put the stop back
         if cancelled and not _restore_orders(exchange, symbol, cancelled):
+            result["stop_lost"] = True
+        return result
+
+    filled_qty = _filled_qty(order, qty)
+    if filled_qty <= 0:
+        result["error"] = f"sell of {qty:.8g} {base} did not fill (status {order.get('status')})"
+        logger.error("Take-profit: %s", result["error"])
+        if cancelled and not _restore_orders(exchange, symbol, cancelled):
+            result["stop_lost"] = True
+        return result
+
+    filled_usd = float(order.get("cost") or filled_qty * price)
+    result.update({"success": True, "amount_usd": filled_usd,
+                   "btc_amount": filled_qty, "order": order})
+    gain = (price / avg_entry - 1) * 100 if avg_entry > 0 else 0.0
+    logger.info(
+        "TAKE-PROFIT: sold %.6f %s @ $%.0f (avg entry $%.0f, +%.2f%%) for $%.2f",
+        filled_qty, base, price, avg_entry, gain, filled_usd,
+    )
+    if filled_qty < qty * (1 - 1e-6):
+        result["partial"] = True
+        logger.warning("Take-profit: only %.8g of %.8g %s sold", filled_qty, qty, base)
+
+    # Whatever the cancelled stop covered and wasn't sold — a partial fill,
+    # or coins held beyond the tracked qty — must get its stop back.
+    covered = sum(float(o.get("remaining") or o.get("amount") or 0) for o in cancelled)
+    left = _amount_to_precision(exchange, symbol, covered - filled_qty)
+    if cancelled and left > 0:
+        if left * price < min_notional:
+            logger.info("Take-profit: %.8g %s left is below the exchange minimum — "
+                        "too small to protect", left, base)
+        elif _restore_orders(exchange, symbol, cancelled, max_amount=left):
+            result["reprotected_qty"] = left
+        else:
             result["stop_lost"] = True
     return result
 
@@ -322,9 +429,14 @@ def _sized_amount(action: str, decision: dict, recommended_usd: float,
 
 
 def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
-            portfolio: dict, size_scale: float = 1.0, dry_run: bool = False) -> dict:
+            portfolio: dict, size_scale: float = 1.0, dry_run: bool = False,
+            max_usd: float | None = None) -> dict:
     """
     Size and (unless dry_run) place a market order + bracket exits.
+
+    max_usd: the amount you approved (live mode). Sizing is recomputed here
+    from fresh balances, and the order never exceeds what you approved; buys
+    go in by quote amount so the price moving can't raise the spend either.
 
     dry_run=True runs the full sizing + gate pipeline and returns the exact
     order that WOULD be submitted (planned_usd / planned_qty), without
@@ -399,6 +511,10 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
             )
             amount = bumped
 
+        if max_usd is not None and amount > max_usd:
+            logger.info("BUY %s: $%.2f capped at the $%.2f you approved", base, amount, max_usd)
+            amount = round(max_usd, 2)
+
         if portfolio["usdt"] < amount + 1.0:
             result["error"] = f"Low USDT: have ${portfolio['usdt']:.2f}, need ${amount:.2f}+fee"
             logger.warning(result["error"])
@@ -430,10 +546,8 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
 
         try:
             result["submitted"] = True
-            order = exchange.create_market_buy_order(symbol, btc_qty)
-            # Prefer the exchange's actual fill over our pre-order estimate
-            filled_qty = float(order.get("filled") or btc_qty)
-            filled_usd = float(order.get("cost") or amount)
+            # by quote amount: spends at most `amount` whatever the price does
+            filled_qty, filled_usd, order = _market_buy(exchange, symbol, amount, price)
             result.update({
                 "success": True, "amount_usd": filled_usd,
                 "btc_amount": filled_qty, "order": order,
@@ -517,8 +631,13 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
                 if cancelled and not _restore_orders(exchange, symbol, cancelled):
                     result["stop_lost"] = True
                 raise
-            filled_qty = float(order.get("filled") or btc_qty)
-            filled_usd = float(order.get("cost") or sell_usd)
+            filled_qty = _filled_qty(order, btc_qty)
+            if filled_qty <= 0:
+                if cancelled and not _restore_orders(exchange, symbol, cancelled):
+                    result["stop_lost"] = True
+                raise RuntimeError(f"sell of {btc_qty:.8g} {base} did not fill "
+                                   f"(status {order.get('status')})")
+            filled_usd = float(order.get("cost") or filled_qty * price)
             result.update({
                 "success": True, "amount_usd": filled_usd,
                 "btc_amount": filled_qty, "order": order,

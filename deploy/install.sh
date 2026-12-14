@@ -22,6 +22,9 @@ set -euo pipefail
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SERVICE_NAME="crypto-bot"
 USER="$(whoami)"
+# The API speaks plain HTTP: keep it on loopback and reach it through nginx
+# (HTTPS). Set API_HOST=0.0.0.0 before running this only if you know why.
+API_HOST="${API_HOST:-127.0.0.1}"
 
 echo "══════════════════════════════════════════"
 echo "  Crypto Bot Deployment — Ubuntu 24.04"
@@ -132,7 +135,7 @@ Wants=network-online.target
 Type=simple
 User=$USER
 WorkingDirectory=$APP_DIR
-ExecStart=$APP_DIR/venv/bin/uvicorn api_server:app --host 0.0.0.0 --port 8100
+ExecStart=$APP_DIR/venv/bin/uvicorn api_server:app --host $API_HOST --port 8100
 Restart=always
 RestartSec=10
 
@@ -151,7 +154,7 @@ UNIT2
 
 sudo systemctl daemon-reload
 sudo systemctl enable ${SERVICE_NAME}-api
-echo "  ✓ API server installed: ${SERVICE_NAME}-api.service (port 8100)"
+echo "  ✓ API server installed: ${SERVICE_NAME}-api.service ($API_HOST:8100 — put nginx/HTTPS in front)"
 
 # ── 7. Install logrotate ────────────────────────────────────────────────────
 echo "▸ Installing logrotate config..."

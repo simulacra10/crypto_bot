@@ -211,7 +211,8 @@ All Claude API calls are **logged** to the database with full prompt + response 
 | **Live Approval** | Telegram ✅ / ½× / 2× / ❌ buttons for every trade in live mode, take-profits included; expires after 5 minutes |
 | **Telegram Access** | Commands and buttons are accepted only from your chat and your user id (set `TELEGRAM_ALLOWED_USER_IDS` for a group chat) |
 | **Hard Ceilings** | `/risk` can't go above `config.RISK_CEILINGS`, and circuit breakers can only be tightened from chat |
-| **Grid/DCA Strategy** | **Off by default** (`GRID_ENABLED`): its levels fall under Binance's $5 minimum and it trades without approval |
+| **Grid/DCA Strategy** | **Off by default, and testnet only** (`GRID_ENABLED` is ignored in live mode): its levels fall under Binance's $5 minimum and it trades without approval |
+| **Your Own Orders** | The bot tags every order it places and only ever cancels its own, so orders you place by hand on Binance are left alone |
 | **Flash Crash Detection** | >2% drop in 5min → emergency alert + immediate analysis |
 | **Allocation Caps** | BTC max 60%, ETH max 25%, other coins max 15% each, total crypto max 80%. Trade size: BTC $6–15, ETH $6–10, alts $6–8 |
 | **Position Limit** | At most 4 coins held at once (`MAX_OPEN_POSITIONS`); a buy that would open a 5th is refused, and new coins stop being analysed until one closes |
@@ -326,6 +327,8 @@ sudo systemctl start crypto-bot crypto-bot-api
 journalctl -u crypto-bot -f     # or: tail -f logs/bot.log
 ```
 
+The API server listens on `127.0.0.1:8100` only, since it speaks plain HTTP. Reach it through nginx with HTTPS (set `API_HOST` before running `install.sh` to change this).
+
 Keep `TESTNET=true` in `.env` for the first run. The bot creates its tables on startup, starts its trading loop on its own, and sends a start message to Telegram that includes which coins passed the startup check. Send `/status` and `/universe` to see where it stands.
 
 The bot creates its tables from `postgres_schema.sql` on every start. It's idempotent, so new tables and indexes land on the next restart.
@@ -366,7 +369,7 @@ Copy `.env.example` to `.env` (the install script does this) and set:
 | `API_SECRET_KEY` | for the dashboard | `openssl rand -hex 32` |
 | `TESTNET` | | `true` (default) = Binance testnet, no real money. `false` = live |
 | `BOT_AUTO_START` | | `true` (default): the loop starts when the process starts, unless a halt or `/stop` is in force |
-| `GRID_ENABLED` | | `false` (default). Leave it off |
+| `GRID_ENABLED` | | `false` (default). Ignored in live mode; leave it off |
 | `DB_TIMEZONE` | | Database session time zone; defaults to the server's |
 | `NEWS_API_KEY`, `COINGECKO_API_KEY`, `LUNARCRUSH_API_KEY` | optional | Higher rate limits / extra sources |
 | `MYSQL_*` | migration only | Read by `migrate_mysql_to_postgres.py`; remove after migrating |
@@ -385,6 +388,7 @@ These are code settings: change them in `config.py` and restart the bot.
 | `UNIVERSE_MIN_QUOTE_VOLUME_USD` | $20M | Minimum 24h volume to stay in the universe (skipped on testnet) |
 | `ANALYSIS_INTERVAL_HOURS` | 4 | Time between cycles |
 | `TAKE_PROFIT_PCT` | 1.5 | The bot sells a position this % above its average entry |
+| `APPROVAL_MAX_DRIFT_PCT` | 2% | A live trade isn't placed if the price moved more than this while you were approving |
 | `RISK_CEILINGS` | max trade $30, crypto 90%, one coin 60%, spec 25% | The most `/risk` can ever allow |
 | `ALT_REVIEW_TRADES` | 30 | Alt trades with an outcome before the one-time review reminder |
 
@@ -412,6 +416,8 @@ Each live trade arrives as a message with the coin, the exact order size after e
 - **❌ Reject**, or no answer within 5 minutes: nothing is placed.
 
 Take-profit sells ask the same way.
+
+After you press, the bot checks again before placing the order. It is **not placed** if, while you were deciding, the bot was stopped or halted, the price moved more than 2% (`APPROVAL_MAX_DRIFT_PCT`), or a cap or the position limit was reached. Buys are placed by dollar amount, so an order never spends more than the amount you approved.
 
 ### Changing risk limits
 
@@ -449,7 +455,7 @@ For coins outside the universe that you want to trade yourself, with a separate 
 /spec reset                         forget realised losses (restores room)
 ```
 
-Every open and close asks for ✅ first. Room is the budget minus open cost and realised losses, so losses stop at the budget until you raise it or reset. Spec P&L is kept out of the core portfolio, so it never trips the main circuit breakers.
+Every open and close asks for ✅ first, and only one spec order runs at a time, so two approvals can't both spend the same room. Adding to an open position moves its stop to cover the whole position. If a sell only partly fills, the rest stays in the sleeve with its stop put back. Room is the budget minus open cost and realised losses, so losses stop at the budget until you raise it or reset. Spec P&L is kept out of the core portfolio, so it never trips the main circuit breakers.
 
 While the sleeve has a budget, the bot scans new and trending coins once a day and suggests at most 2. Each suggestion has passed code filters (Binance volume, history, price match) and Claude research (score ≥ 70). It shows the research, size and exits with **½× / ✅ Take it / 2× / ❌ Dismiss**, stays open 12 hours, and is refused if the price moved more than 10% since.
 
@@ -462,6 +468,8 @@ While the sleeve has a budget, the bot scans new and trending coins once a day a
 ### Pausing and halts
 
 `/stop` pauses trading, and the pause survives restarts. A circuit breaker halts the same way and tells you why. Review what happened, then `/start` to resume: it clears the halt and restarts the loss-streak count.
+
+While stopped or halted, no buy goes through: core trades and spec buys are refused even if you press ✅ on a prompt sent earlier. `/spec close` still works, since selling only reduces risk. If `/stop` can't save the halt to the database it says so; and if the bot restarts and can't read the halt state, it stays stopped until you send `/start`.
 
 ---
 

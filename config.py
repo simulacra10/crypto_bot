@@ -77,6 +77,10 @@ CYCLE_TOP_N        = 3
 MAX_OPEN_POSITIONS = 4      # coins the bot may hold at once; a buy that would
                             # open a 5th is refused (spec positions don't count)
 POSITION_DUST_USD  = 1.0    # a tracked position worth less is treated as closed
+
+# Live approval waits up to 5 minutes. If the price has moved more than this
+# since the analysis by the time you approve, the trade is not placed.
+APPROVAL_MAX_DRIFT_PCT = 0.02
 ALT_REVIEW_TRADES  = 30     # evaluated trades beyond the anchors → one-time
                             # review reminder before widening the universe
 ASSET_CONFIG = {
@@ -189,7 +193,10 @@ MAX_GATE_TRADE_USD = 45.0  # absolute ceiling for gate trades
 # list lives only in memory (orphaned on restart); every stop re-placement
 # cancels ALL open orders on the symbol, grid included; and resting grid
 # sells compete with the whole-position stop for the same balance.
-GRID_ENABLED = os.getenv("GRID_ENABLED", "false").lower() == "true"
+# Testnet only: its orders are placed without your approval, so GRID_ENABLED
+# is ignored in live mode (logged at startup).
+GRID_REQUESTED = os.getenv("GRID_ENABLED", "false").lower() == "true"
+GRID_ENABLED = GRID_REQUESTED and TESTNET
 
 # Circuit breaker thresholds (Phase-1 risk improvements)
 DAILY_LOSS_HALT_PCT   = 0.03  # Pause for the day if portfolio drops 3% intraday

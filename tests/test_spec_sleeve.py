@@ -71,8 +71,9 @@ class FakeEx:
     def price_to_precision(self, symbol, price):
         return f"{price:.10f}"
 
-    def create_market_buy_order(self, symbol, qty):
-        return {"filled": qty, "cost": qty * self.price}
+    def create_market_buy_order_with_cost(self, symbol, cost, params=None):
+        qty = cost / self.price
+        return {"filled": qty, "cost": cost}
 
     def create_market_sell_order(self, symbol, qty):
         self.sells.append(qty)
@@ -87,7 +88,8 @@ class FakeEx:
     def create_order(self, symbol, type, side, amount, price=None, params=None):
         self.orders.append({"type": type, "side": side, "amount": amount, "price": price,
                             "params": params})
-        self.open_orders.append({"id": f"o{len(self.orders)}"})
+        self.open_orders.append({"id": f"o{len(self.orders)}",
+                                 "clientOrderId": (params or {}).get("newClientOrderId")})
         return {"id": f"o{len(self.orders)}"}
 
 
@@ -256,7 +258,7 @@ class Flows(StoreCase):
 
         core = ss.core_view(full(usdt=100.0), {"positions": {}, "realised_pnl": 0.0})
         self.more = [
-            mock.patch.multiple(main, exchange=self.ex, _say=say,
+            mock.patch.multiple(main, exchange=self.ex, _say=say, bot_active=True,
                                 _check_execution_health=nothing, _warn_if_unprotected=nothing,
                                 _core_portfolio=lambda: core),
             mock.patch.object(main.db, "log_event",
@@ -299,6 +301,57 @@ class Flows(StoreCase):
             asyncio.run(main._spec_open_flow("BTC", 8.0, 0.25, None))
         buy.assert_not_called()
         self.assertIn("core coin", self.said[-1])
+
+    # ── audit fixes (2026-12-14) ──
+
+    def test_a_stopped_bot_refuses_a_spec_open_before_asking(self):
+        with mock.patch.object(main, "bot_active", False), self.approve(True), \
+             mock.patch.object(executor, "spec_buy") as buy:
+            asyncio.run(main._spec_open_flow("PEPE", 8.0, 0.25, None))
+        buy.assert_not_called()
+        self.assertIn("stopped", self.said[-1])
+
+    def test_a_stop_while_you_decide_cancels_the_buy(self):
+        async def ask_then_stop(text, usd, timeout=300):
+            main.bot_active = False          # /stop or a breaker during the prompt
+            return True
+        with mock.patch.object(main, "_ask_approval", ask_then_stop), \
+             mock.patch.object(executor, "spec_buy") as buy:
+            asyncio.run(main._spec_open_flow("PEPE", 8.0, 0.25, None))
+        buy.assert_not_called()
+        self.assertIn("not bought", self.said[-1])
+
+    def test_two_approvals_cannot_spend_the_same_room(self):
+        async def both():           # $20 budget: room for one $12 buy, not two
+            await asyncio.gather(main._spec_open_flow("PEPE", 12.0, 0.25, None),
+                                 main._spec_open_flow("PEPE", 12.0, 0.25, None))
+        with self.approve(True):
+            asyncio.run(both())
+        self.assertAlmostEqual(ss.load()["positions"][PEPE]["cost"], 12.0, places=3)
+        self.assertTrue(any("room" in s for s in self.said), self.said)
+
+    def test_adding_to_a_position_protects_all_of_it(self):
+        ss.record_open(PEPE, 800_000, 8.0, 0.25, None)
+        self.ex.balance = {"USDT": {"free": 100.0, "total": 100.0},
+                           "PEPE": {"free": 0, "used": 800_000, "total": 1_600_000}}
+        with self.approve(True):
+            asyncio.run(main._spec_open_flow("PEPE", 8.0, 0.25, None))
+        self.assertEqual(float(self.ex.orders[-1]["amount"]), 1_600_000)   # was 800,000
+
+    def test_a_partly_filled_close_keeps_the_rest_in_the_sleeve(self):
+        ss.record_open(PEPE, 2_000_000, 20.0, 0.25, None)
+        self.ex.open_orders = [{"id": "s1", "clientOrderId": "cbot-sl-1", "side": "sell",
+                                "amount": 2_000_000, "remaining": 2_000_000,
+                                "stopPrice": 0.0000075, "price": 0.0000072,
+                                "info": {"type": "STOP_LOSS_LIMIT"}}]
+        self.ex.create_market_sell_order = lambda sym, qty: {
+            "filled": qty / 2, "cost": qty / 2 * self.ex.price}
+        pos = ss.load()["positions"][PEPE]
+        asyncio.run(main._spec_sell(PEPE, pos, 2_000_000, self.ex.price, "test"))
+        left = ss.load()["positions"][PEPE]
+        self.assertEqual((left["qty"], round(left["cost"], 6)), (1_000_000, 10.0))
+        self.assertEqual(float(self.ex.orders[-1]["amount"]), 1_000_000)   # stop back on the rest
+        self.assertIn("Only part filled", self.said[-1])
 
     def test_take_profit_you_set_sells_without_asking(self):
         ss.record_open(PEPE, 800_000, 8.0, 0.25, 0.5)

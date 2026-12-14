@@ -90,7 +90,8 @@ class CycleHarness(unittest.TestCase):
                     "risk": "low", "reason": "test", "signals": [],
                     "ml_buy_signal": False, "ml_sell_signal": False}
 
-        def fake_execute(ex, decision, s, port, size_scale=1.0, dry_run=False):
+        def fake_execute(ex, decision, s, port, size_scale=1.0, dry_run=False,
+                         max_usd=None):
             if not dry_run:
                 self.executed.append(s["symbol"])
             return {"action": decision["action"], "success": True, "submitted": not dry_run,

@@ -94,9 +94,9 @@ class FakeEx:
     def price_to_precision(self, symbol, price):
         return f"{price:.2f}"
 
-    def create_market_buy_order(self, symbol, qty):
-        self.bought.append((symbol, qty))
-        return {"filled": qty, "cost": qty * 2500.0}
+    def create_market_buy_order_with_cost(self, symbol, cost, params=None):
+        self.bought.append((symbol, cost / 2500.0))
+        return {"filled": cost / 2500.0, "cost": cost}
 
     def fetch_open_orders(self, symbol):
         return []

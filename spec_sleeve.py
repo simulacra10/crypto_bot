@@ -70,7 +70,10 @@ def record_open(symbol: str, qty: float, cost: float,
     if pos:   # adding to an open spec position: average in, latest exits win
         pos["qty"] += qty
         pos["cost"] += cost
-        pos.update(stop_pct=stop_pct, tp_pct=tp_pct)
+        # "nostop" on an add-on places no new stop, so the old one (and its
+        # percentage) still stands; likewise a missing tp keeps the old one
+        pos.update(stop_pct=pos.get("stop_pct") if stop_pct is None else stop_pct,
+                   tp_pct=pos.get("tp_pct") if tp_pct is None else tp_pct)
     else:
         state["positions"][symbol] = {"qty": qty, "cost": cost, "stop_pct": stop_pct,
                                       "tp_pct": tp_pct, "opened_at": int(time.time())}
@@ -84,6 +87,29 @@ def record_close(symbol: str, proceeds: float) -> float:
     if not pos:
         return 0.0
     pnl = proceeds - pos["cost"]
+    state["realised_pnl"] = state.get("realised_pnl", 0.0) + pnl
+    save(state)
+    return pnl
+
+
+def record_sell(symbol: str, qty_sold: float, proceeds: float) -> float:
+    """
+    Book a sell the bot placed. A full fill closes the position; a partial
+    fill closes only that share (its slice of the cost) and the rest stays
+    open in the ledger. Returns the realised P&L of what was sold.
+    """
+    state = load()
+    pos = state["positions"].get(symbol)
+    if not pos or qty_sold <= 0:
+        return 0.0
+    if qty_sold >= pos["qty"] * (1 - 1e-6):
+        state["positions"].pop(symbol)
+        cost_sold = pos["cost"]
+    else:
+        cost_sold = pos["cost"] * qty_sold / pos["qty"]
+        pos["qty"] -= qty_sold
+        pos["cost"] -= cost_sold
+    pnl = proceeds - cost_sold
     state["realised_pnl"] = state.get("realised_pnl", 0.0) + pnl
     save(state)
     return pnl

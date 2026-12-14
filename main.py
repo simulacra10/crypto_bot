@@ -123,12 +123,15 @@ EXEC_FAIL_ALERT    = 3   # alert when this many of the window failed
 _exec_alerted:     bool  = False  # de-dupe: alert once per failure streak
 
 
-def _persist_halt(reason: str):
-    """Record a durable halt so auto-start cannot resurrect trading past it."""
+def _persist_halt(reason: str) -> bool:
+    """Record a durable halt so auto-start cannot resurrect trading past it.
+    False = not saved: a restart would not know about this halt."""
     try:
         db.set_state("halted", reason)
+        return True
     except Exception as exc:
         logger.error("Failed to persist halt state: %s", exc)
+        return False
 
 
 async def _check_execution_health(result: dict, symbol: str):
@@ -190,8 +193,9 @@ async def _warn_if_unprotected(result: dict, symbol: str):
                      "warning", {"symbol": symbol, "error": result.get("error")})
         await notify(
             f"⚠️ *Position unprotected*\n"
-            f"A {_esc(sym)} sell failed after its stop\\-loss was cancelled, and the "
-            f"stop could *not* be restored\\. Check open orders\\."
+            f"A {_esc(sym)} sell cancelled its stop\\-loss and "
+            f"{'only partly filled' if result.get('success') else 'failed'}; the stop could "
+            f"*not* be put back on the {_esc(sym)} still held\\. Check open orders\\."
         )
         return
     if result.get("take_profit"):
@@ -276,6 +280,11 @@ async def _check_take_profit(exchange, snap: dict) -> bool:
         if not confirmed:
             logger.info("Take-profit rejected/expired by user — %s position kept.", base)
             return False
+        if not bot_active:
+            logger.info("Take-profit for %s not placed — the bot was stopped meanwhile", base)
+            await notify(f"⛔ {_esc(base)} take\\-profit *not placed*: the bot was stopped "
+                         f"while waiting for your approval")
+            return False
 
     result = executor.take_profit_sell(exchange, symbol, sell_qty, pos["avg_entry"], price)
     await _check_execution_health(result, symbol)
@@ -286,6 +295,11 @@ async def _check_take_profit(exchange, snap: dict) -> bool:
 
     db.update_position(symbol, "sell", result["btc_amount"], result["amount_usd"])
     base = symbol.split("/")[0]
+    if result.get("partial"):
+        left = sell_qty - result["btc_amount"]
+        await notify(f"⚠️ {_esc(base)} take\\-profit filled only partly: "
+                     f"{_esc(f'{left:.8g}')} {_esc(base)} still held"
+                     + (", stop\\-loss put back on it" if result.get("reprotected_qty") else ""))
     tp_decision = {
         "action": "sell", "trade_usd": result["amount_usd"], "confidence": 1.0,
         "risk": "low", "reason": f"Take-profit: position +{gain_pct:.2f}% vs avg entry",
@@ -1071,6 +1085,48 @@ def _apply_allocation_caps(decision: dict, base: str, cfg: dict, full_port: dict
                     base, full_port["crypto_alloc_pct"])
 
 
+async def _recheck_after_approval(symbol: str, base: str, cfg: dict, decision: dict,
+                                  snap: dict) -> tuple | None:
+    """
+    After you approve a live trade (up to 5 minutes later): refuse it if the
+    bot was stopped or halted meanwhile, or the price moved more than
+    APPROVAL_MAX_DRIFT_PCT; otherwise re-read balances and re-apply the caps
+    and the position limit. Returns (snap, full_port, port) to execute with,
+    or None when the trade must not go ahead (logged and reported).
+    """
+    def refuse(why: str):
+        logger.info("%s trade not placed after approval — %s", base, why)
+        db.log_trade({"action": decision["action"], "amount_usd": 0, "btc_amount": 0,
+                      "success": False, "error": f"after approval: {why}"}, decision, snap)
+        return notify(f"⛔ {_esc(base)} trade *not placed*: {_esc(why)}")
+
+    if not bot_active:
+        await refuse("the bot was stopped or halted while waiting for your approval")
+        return None
+    try:
+        price = float((await asyncio.to_thread(exchange.fetch_ticker, symbol))["last"])
+        full_port = await asyncio.to_thread(_core_portfolio)
+    except Exception as exc:
+        await refuse(f"couldn't re-check price and balances ({exc})")
+        return None
+    drift = price / snap["price"] - 1 if snap.get("price") else 0.0
+    if abs(drift) > config.APPROVAL_MAX_DRIFT_PCT:
+        await refuse(f"price moved {drift:+.1%} since the analysis "
+                     f"(limit ±{config.APPROVAL_MAX_DRIFT_PCT:.0%})")
+        return None
+    action, reason = decision["action"], decision["reason"]
+    _apply_allocation_caps(decision, base, cfg, full_port, _open_positions(full_port))
+    if decision["action"] != action:
+        why = decision["reason"].split(" — was:")[0]
+        decision.update(action=action, reason=reason)   # the record keeps what you approved
+        await refuse(why)
+        return None
+    port = {"usdt": full_port["usdt"],
+            "btc": full_port["holdings"].get(base, {}).get("amount", 0),
+            "total_usd": full_port["total_usd"]}
+    return {**snap, "price": price}, full_port, port
+
+
 async def _run_asset_cycle(symbol: str, snap: dict | None = None) -> None:
     """Take-profit → analysis → gates → (approval) → execution → notify, for one asset."""
     global _last_ml_prediction, _last_ml_price
@@ -1175,15 +1231,23 @@ async def _run_asset_cycle(symbol: str, snap: dict | None = None) -> None:
                 )
                 return
             decision["user_size_mult"] = float(user_scale)   # kept with the trade
+            approved = preview if float(user_scale) == 1.0 else size_options[float(user_scale)]
+            max_usd = float(approved["planned_usd"])
+            # The approval can take minutes: re-check everything it relied on
+            fresh = await _recheck_after_approval(symbol, base, cfg, decision, snap)
+            if fresh is None:
+                return
+            snap, full_port, port = fresh
         else:
             user_scale = 1.0
+            max_usd = None
 
         # Execute (executor has its own code-level safety checks; the
         # circuit-breaker sizing scale — and the size you chose — must reach
         # the EXECUTED amount)
         result = await asyncio.to_thread(
             executor.execute, exchange, decision, snap, port,
-            size_scale=_sizing_scale * float(user_scale))
+            size_scale=_sizing_scale * float(user_scale), max_usd=max_usd)
         if result.get("risk_data"):
             decision["risk_data"] = result["risk_data"]
         await _check_execution_health(result, symbol)
@@ -1577,7 +1641,9 @@ async def _post_init(app: Application):
     try:
         halt_reason = db.get_state("halted")
     except Exception as exc:
+        # fail closed: an unreadable halt record might be a halt
         logger.warning("Could not read halt state: %s", exc)
+        halt_reason = f"halt state unreadable ({exc})"
     if halt_reason:
         logger.warning("Auto-start SUPPRESSED — durable halt active: %s", halt_reason)
         try:
@@ -1639,13 +1705,19 @@ async def cmd_stop(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
     bot_active = False
-    _persist_halt("manual stop via /stop")  # survives systemd restarts
+    saved = _persist_halt("manual stop via /stop")  # survives systemd restarts
     if analysis_loop:
         analysis_loop.cancel()
     await ws_stream.stop()
     for t in _ws_tasks:
         t.cancel()
-    await update.message.reply_text("⛔ Bot stopped (WebSocket streams closed).")
+    text = ("⛔ Bot stopped (WebSocket streams closed). Pending approvals will be "
+            "refused if pressed.")
+    if not saved:
+        text += ("\n\n⚠️ The stop could NOT be saved to the database: if the bot "
+                 "restarts it will start trading again. Check the database, or set "
+                 "BOT_AUTO_START=false.")
+    await update.message.reply_text(text)
     logger.info("Bot stopped by user.")
     db.log_event("bot_stop", "Bot stopped by user")
 
@@ -2087,7 +2159,23 @@ async def _ask_approval(text: str, usd: float | None, timeout: int = 300) -> boo
     return bool(await _ask_choice(text, usd, timeout=timeout))
 
 
+# One spec order at a time: room is checked, the order placed and the ledger
+# updated under this lock, so two approvals can't both spend the same room
+# (or a close race a take-profit for the same coins).
+_spec_order_lock = asyncio.Lock()
+
+STOPPED_REASON = "the bot is stopped or halted — send /start first"
+
+
+def _spec_existing_qty(symbol: str) -> float:
+    return float((_spec_state()["positions"].get(symbol) or {}).get("qty", 0.0))
+
+
 async def _spec_open_flow(base: str, usd: float, stop_pct, tp_pct) -> None:
+    if not bot_active:
+        await _say(f"⚠️ Not opened — {STOPPED_REASON}.")
+        return
+
     def check():
         core = _core_portfolio()
         return spec_sleeve.check_open(exchange, base, usd, stop_pct, tp_pct,
@@ -2104,22 +2192,27 @@ async def _spec_open_flow(base: str, usd: float, stop_pct, tp_pct) -> None:
 
     if not await _ask_approval(spec_sleeve.describe_plan(plan), plan.usd):
         return
-    try:   # re-check: price, room and balances may have moved while you decided
-        plan = await asyncio.to_thread(check)
-    except ValueError as exc:
-        await _say(f"⚠️ Not bought — {exc}")
-        return
+    async with _spec_order_lock:
+        if not bot_active:
+            await _say(f"⚠️ {base} not bought — {STOPPED_REASON}.")
+            return
+        try:   # re-check: price, room and balances may have moved while you decided
+            plan = await asyncio.to_thread(check)
+        except ValueError as exc:
+            await _say(f"⚠️ Not bought — {exc}")
+            return
 
-    result = await asyncio.to_thread(executor.spec_buy, exchange, plan.symbol, plan.usd,
-                                     plan.price, plan.stop_pct, plan.stop_type)
-    await _check_execution_health(result, plan.symbol)
-    if not result["success"]:
-        db.log_event("spec_trade", f"{plan.symbol} buy failed: {result.get('error')}", "warning",
-                     {"symbol": plan.symbol, "usd": plan.usd})
-        await _say(f"⚠️ Spec buy of {plan.symbol} failed: {result.get('error')}")
-        return
-    spec_sleeve.record_open(plan.symbol, result["btc_amount"], result["amount_usd"],
-                            plan.stop_pct, plan.tp_pct)
+        result = await asyncio.to_thread(executor.spec_buy, exchange, plan.symbol, plan.usd,
+                                         plan.price, plan.stop_pct, plan.stop_type,
+                                         _spec_existing_qty(plan.symbol))
+        await _check_execution_health(result, plan.symbol)
+        if not result["success"]:
+            db.log_event("spec_trade", f"{plan.symbol} buy failed: {result.get('error')}",
+                         "warning", {"symbol": plan.symbol, "usd": plan.usd})
+            await _say(f"⚠️ Spec buy of {plan.symbol} failed: {result.get('error')}")
+            return
+        spec_sleeve.record_open(plan.symbol, result["btc_amount"], result["amount_usd"],
+                                plan.stop_pct, plan.tp_pct)
     db.log_event("spec_trade", f"{plan.symbol} BUY ${result['amount_usd']:.2f}",
                  data={"symbol": plan.symbol, "action": "buy", "usd": result["amount_usd"],
                        "qty": result["btc_amount"], "price": result.get("fill_price"),
@@ -2158,19 +2251,32 @@ async def _spec_close_flow(coin: str) -> None:
 
 
 async def _spec_sell(symbol: str, pos: dict, qty: float, price: float, reason: str) -> bool:
-    avg = pos["cost"] / pos["qty"] if pos["qty"] else price
-    result = await asyncio.to_thread(executor.take_profit_sell, exchange, symbol, qty, avg, price)
-    await _check_execution_health(result, symbol)
-    await _warn_if_unprotected(result, symbol)   # a failed sell may have lost the stop
-    if not result["success"]:
-        await _say(f"⚠️ Spec sell of {symbol} failed: {result.get('error')}")
-        return False
-    pnl = spec_sleeve.record_close(symbol, result["amount_usd"])
+    async with _spec_order_lock:
+        pos = _spec_state()["positions"].get(symbol)   # may have closed meanwhile
+        if not pos:
+            return False
+        qty = min(qty, pos["qty"])
+        avg = pos["cost"] / pos["qty"] if pos["qty"] else price
+        result = await asyncio.to_thread(executor.take_profit_sell, exchange, symbol, qty,
+                                         avg, price)
+        await _check_execution_health(result, symbol)
+        await _warn_if_unprotected(result, symbol)   # a failed/partial sell may lose the stop
+        if not result["success"]:
+            await _say(f"⚠️ Spec sell of {symbol} failed: {result.get('error')}")
+            return False
+        # only what actually filled leaves the ledger
+        pnl = spec_sleeve.record_sell(symbol, result["btc_amount"], result["amount_usd"])
     db.log_event("spec_trade", f"{symbol} SELL ${result['amount_usd']:.2f} ({reason})",
                  data={"symbol": symbol, "action": "sell", "usd": result["amount_usd"],
-                       "qty": result["btc_amount"], "pnl": round(pnl, 2), "reason": reason})
-    await _say(f"🎲 Sold {symbol} for ${result['amount_usd']:.2f} — {reason}, "
-               f"P&L {'+' if pnl >= 0 else '−'}${abs(pnl):.2f}")
+                       "qty": result["btc_amount"], "pnl": round(pnl, 2), "reason": reason,
+                       "partial": bool(result.get("partial"))})
+    msg = (f"🎲 Sold {result['btc_amount']:.8g} {symbol.split('/')[0]} for "
+           f"${result['amount_usd']:.2f} — {reason}, P&L {'+' if pnl >= 0 else '−'}${abs(pnl):.2f}")
+    if result.get("partial"):
+        msg += (f"\n⚠️ Only part filled: {qty - result['btc_amount']:.8g} still held and "
+                f"still in the sleeve" + (", stop put back on it"
+                                          if result.get("reprotected_qty") else ""))
+    await _say(msg)
     return True
 
 
@@ -2217,7 +2323,10 @@ async def _manage_spec_positions() -> None:
         held, _ = md.held(bal, base)
         if held < pos["qty"] * 0.5:
             proceeds = await asyncio.to_thread(_spec_exit_proceeds, symbol, pos, price)
-            pnl = spec_sleeve.record_close(symbol, proceeds)
+            async with _spec_order_lock:
+                if symbol not in _spec_state()["positions"]:
+                    continue   # booked by a sell that finished meanwhile
+                pnl = spec_sleeve.record_close(symbol, proceeds)
             db.log_event("spec_trade", f"{symbol} closed on the exchange (stop or manual)",
                          data={"symbol": symbol, "action": "sell", "usd": round(proceeds, 2),
                                "pnl": round(pnl, 2), "reason": "closed on exchange"})
@@ -2280,6 +2389,16 @@ async def _offer_suggestion(report: dict) -> None:
 
     usd = plan.usd if scale == 1.0 else sugg.size_options[scale]
     base = plan.symbol.split("/")[0]
+    async with _spec_order_lock:
+        await _take_suggestion(sugg, plan, base, usd, scale)
+
+
+async def _take_suggestion(sugg, plan, base: str, usd: float, scale: float) -> None:
+    """Re-check and buy a suggestion you took (called under _spec_order_lock)."""
+    if not bot_active:   # a suggestion stays open for hours; a halt since then wins
+        spec_suggest.mark(sugg.id, "refused", decided_at=int(time.time()), reason="bot stopped")
+        await _say(f"⚠️ {plan.symbol} not bought — {STOPPED_REASON}.")
+        return
 
     def recheck():
         core = _core_portfolio()
@@ -2297,7 +2416,8 @@ async def _offer_suggestion(report: dict) -> None:
         return
 
     result = await asyncio.to_thread(executor.spec_buy, exchange, fresh.symbol, fresh.usd,
-                                     fresh.price, fresh.stop_pct, fresh.stop_type)
+                                     fresh.price, fresh.stop_pct, fresh.stop_type,
+                                     _spec_existing_qty(fresh.symbol))
     await _check_execution_health(result, fresh.symbol)
     if not result["success"]:
         spec_suggest.mark(sugg.id, "failed", decided_at=int(time.time()), reason=result.get("error"))
@@ -2495,6 +2615,26 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
 
 # ── Entry point ────────────────────────────────────────────────────────────
 
+ORDER_TAGGING_KEY = "order_tagging_since_ms"
+
+
+def _init_order_tagging() -> None:
+    """
+    The bot cancels only its own orders (executor.is_bot_order): tagged ones,
+    plus untagged ones older than the moment tagging began — those predate
+    the tag and were placed by the bot. That moment is recorded once.
+    """
+    try:
+        raw = db.get_state(ORDER_TAGGING_KEY)
+        if raw is None:
+            raw = str(int(time.time() * 1000))
+            db.set_state(ORDER_TAGGING_KEY, raw)
+        executor.ORDER_TAGGING_SINCE_MS = int(raw)
+    except Exception as exc:
+        logger.warning("Order tagging start unknown (%s) — untagged orders will be "
+                       "left alone", exc)
+
+
 def main():
     global exchange, tg_app
 
@@ -2511,6 +2651,7 @@ def main():
 
     db.init()
     risk_settings.load()   # /risk overrides survive restarts
+    _init_order_tagging()
     exchange = md.get_exchange()
 
     logger.info(
@@ -2520,6 +2661,9 @@ def main():
     )
     if not config.TESTNET:
         logger.warning("LIVE MODE — every buy/sell will require Telegram confirmation")
+    if config.GRID_REQUESTED and not config.GRID_ENABLED:
+        logger.warning("GRID_ENABLED ignored: grid orders skip approval, so they run on "
+                       "testnet only")
 
     tg_app = Application.builder().token(config.TELEGRAM_TOKEN).post_init(_post_init).build()
     tg_app.add_handler(CommandHandler("start",   cmd_start))

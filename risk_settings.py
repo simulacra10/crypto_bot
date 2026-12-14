@@ -51,7 +51,7 @@ def _ceil(name: str) -> Callable[[], float]:
 
 GLOBAL: dict[str, Setting] = {s.name: s for s in (
     Setting("max_trade", "usd", _c("MAX_TRADE_USD"), _c("MIN_TRADE_USD"),
-            _ceil("max_trade_usd"), "largest single trade, any coin"),
+            _ceil("max_trade_usd"), "largest single trade, any coin (ML-gate trades: max_gate_trade)"),
     Setting("max_gate_trade", "usd", _c("MAX_GATE_TRADE_USD"), _c("MIN_TRADE_USD"),
             _ceil("max_gate_trade_usd"), "largest ML-signal (3×) trade"),
     Setting("max_crypto", "pct", _c("MAX_TOTAL_CRYPTO_PCT"), lambda: 0.0,

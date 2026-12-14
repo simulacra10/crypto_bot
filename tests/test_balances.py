@@ -47,7 +47,8 @@ class LockingExchange:
 
     @staticmethod
     def _stop(qty, trigger, oid):
-        return {"id": oid, "type": "stop_loss_limit", "side": "sell", "amount": qty,
+        return {"id": oid, "clientOrderId": f"cbot-sl-{oid}",   # placed by the bot
+                "type": "stop_loss_limit", "side": "sell", "amount": qty,
                 "remaining": qty, "price": round(trigger * 0.999, 2), "stopPrice": trigger,
                 "info": {"type": "STOP_LOSS_LIMIT"}}
 
@@ -77,6 +78,12 @@ class LockingExchange:
         self.btc -= qty
         self.sold.append(qty)
         return {"filled": qty, "cost": qty * 100_000.0}
+
+    def create_market_buy_order_with_cost(self, symbol, cost, params=None):
+        qty = cost / 100_000.0
+        self.btc += qty
+        self.usdt -= cost
+        return {"filled": qty, "cost": cost}
 
     def create_order(self, symbol, type, side, amount, price=None, params=None):
         if self.fail_restore:
@@ -160,7 +167,6 @@ class SellWithRestingStop(unittest.TestCase):
 class BuyProtectsWholePosition(unittest.TestCase):
     def test_new_stop_covers_prior_locked_holding_plus_the_fill(self):
         ex = LockingExchange(btc=0.002, stop_qty=0.002)
-        ex.create_market_buy_order = lambda sym, qty: {"filled": qty, "cost": qty * 100_000.0}
         held_total = market_data.get_portfolio(ex)["btc"]          # 0.002, not 0
         with mock.patch.object(risk_manager, "assess_trade", return_value=_risk(98_000.0)):
             result = executor.execute(ex, {"action": "buy", "confidence": 0.7},

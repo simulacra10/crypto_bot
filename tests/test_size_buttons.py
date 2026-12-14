@@ -17,7 +17,7 @@ from unittest import mock
 import config
 import executor
 import main
-from tests.test_asset_cycle import BTC, ETH, CycleHarness
+from tests.test_asset_cycle import BTC, ETH, CycleHarness, full_port
 
 LIM = config.asset_limits(BTC)   # $6–15
 
@@ -107,7 +107,7 @@ class CycleExecutesTheChosenSize(CycleHarness):
     def test_choosing_double_reaches_the_executor(self):
         scales, asked = [], []
 
-        def record(ex, decision, s, port, size_scale=1.0, dry_run=False):
+        def record(ex, decision, s, port, size_scale=1.0, dry_run=False, max_usd=None):
             scales.append((s["symbol"], size_scale, dry_run))
             return {"action": decision["action"], "success": True, "submitted": not dry_run,
                     "amount_usd": 8.0 * size_scale, "btc_amount": 0.0001,
@@ -118,6 +118,8 @@ class CycleExecutesTheChosenSize(CycleHarness):
             asked.append(sorted(size_options))
             return 2.0 if snap["symbol"] == BTC else 0.0
 
+        main.exchange.fetch_ticker.side_effect = lambda sym: {   # unchanged since analysis
+            "last": 100_000.0 if sym == BTC else 2500.0}
         with mock.patch.object(config, "TESTNET", False), \
              mock.patch.object(main.executor, "execute", side_effect=record), \
              mock.patch.object(main, "request_confirmation", choose_double):
@@ -128,6 +130,59 @@ class CycleExecutesTheChosenSize(CycleHarness):
         self.assertFalse(any(s == ETH and not dry for s, _, dry in scales))  # ETH rejected
         btc = [t for t in self.trades if t["symbol"] == BTC][0]
         self.assertTrue(btc["result"]["success"])
+
+
+class CycleRechecksAfterApproval(CycleHarness):
+    """Live approval can take 5 minutes: what it relied on is checked again."""
+
+    def setUp(self):
+        super().setUp()
+        self.calls = []
+        self.price = {BTC: 100_000.0, ETH: 2500.0}
+        main.exchange.fetch_ticker.side_effect = lambda sym: {"last": self.price[sym]}
+
+    def run_live(self, answer=1.0, during=None):
+        def record(ex, decision, s, port, size_scale=1.0, dry_run=False, max_usd=None):
+            if not dry_run:
+                self.calls.append((s["symbol"], size_scale, max_usd, s["price"]))
+            return {"action": decision["action"], "success": True, "submitted": not dry_run,
+                    "amount_usd": 8.0 * size_scale, "btc_amount": 0.0001,
+                    "planned_usd": 8.0 * size_scale, "planned_qty": 0.0001, "error": None}
+
+        async def approve(decision, snap, port, timeout=300, preview=None, size_options=None):
+            if during:
+                during(snap["symbol"])
+            return answer if snap["symbol"] == BTC else 0.0
+
+        with mock.patch.object(config, "TESTNET", False), \
+             mock.patch.object(main.executor, "execute", side_effect=record), \
+             mock.patch.object(main, "request_confirmation", approve):
+            self.run_cycle()
+
+    def test_the_amount_you_approved_is_the_ceiling(self):
+        self.run_live(answer=2.0)
+        self.assertEqual(self.calls, [(BTC, 2.0, 16.0, 100_000.0)])
+
+    def test_a_stop_while_you_decide_places_nothing(self):
+        self.run_live(during=lambda sym: setattr(main, "bot_active", False))
+        self.assertEqual(self.calls, [])
+        self.assertTrue(any("not placed" in n for n in self.notes), self.notes)
+
+    def test_a_price_jump_while_you_decide_places_nothing(self):
+        self.run_live(during=lambda sym: self.price.update({BTC: 103_000.0}))
+        self.assertEqual(self.calls, [])
+        self.assertTrue(any("price moved" in n for n in self.notes), self.notes)
+
+    def test_small_moves_execute_at_the_fresh_price(self):
+        self.run_live(during=lambda sym: self.price.update({BTC: 100_500.0}))
+        self.assertEqual(self.calls, [(BTC, 1.0, 8.0, 100_500.0)])
+
+    def test_a_cap_reached_while_you_decide_places_nothing(self):
+        def fill_btc(sym):
+            self.multi.get_full_portfolio.side_effect = lambda ex: full_port(btc_usd=400.0)  # 69% > 60%
+        self.run_live(during=fill_btc)
+        self.assertEqual(self.calls, [])
+        self.assertTrue(any("already at" in n for n in self.notes), self.notes)
 
 
 class RequestConfirmationReturnsTheScale(unittest.TestCase):
