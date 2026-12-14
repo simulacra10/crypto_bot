@@ -56,6 +56,14 @@ class FakeExchange:
         self.created: list[dict] = []
         self.cancelled: list[str] = []
         self.limit_orders: list[tuple] = []
+        self.open_orders = [{"id": "old-stop", "clientOrderId": "cbot-sl-old"}]
+        self.held = 0.002
+
+    def fetch_balance(self):
+        return {"BTC": {"total": self.held, "free": self.held}}
+
+    def fetch_ticker(self, symbol):
+        return {"last": 100_000.0}
 
     def amount_to_precision(self, symbol, qty):
         return f"{math.floor(qty * 1e6) / 1e6:.6f}"
@@ -64,17 +72,24 @@ class FakeExchange:
         return f"{price:.2f}"
 
     def fetch_open_orders(self, symbol):
-        return [{"id": "old-stop", "clientOrderId": "cbot-sl-old"}]
+        return list(self.open_orders)
 
     def cancel_order(self, order_id, symbol):
         self.cancelled.append(order_id)
+        self.open_orders = [o for o in self.open_orders if o["id"] != order_id]
 
     def create_market_sell_order(self, symbol, qty, params=None):
+        self.held -= qty
         return {"status": "closed", "filled": qty, "cost": qty * 100_000.0}
 
     def create_order(self, **kw):
         self.created.append(kw)
-        return {"id": "new-stop"}
+        self.open_orders.append({"id": "new-stop", "status": "open", "type": kw["type"],
+                                 "side": "sell", "amount": float(kw["amount"]),
+                                 "remaining": float(kw["amount"]), "price": kw.get("price"),
+                                 "clientOrderId": (kw.get("params") or {}).get("newClientOrderId"),
+                                 "stopPrice": (kw.get("params") or {}).get("stopPrice")})
+        return {"id": "new-stop", "status": "open", "type": kw["type"], "side": "sell", "amount": float(kw["amount"]), "remaining": float(kw["amount"]), "price": kw.get("price"), "stopPrice": (kw.get("params") or {}).get("stopPrice")}
 
     def create_limit_order(self, symbol, side, qty, price, params=None):
         self.limit_orders.append((side, qty, price))

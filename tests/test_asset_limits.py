@@ -102,7 +102,7 @@ class FakeEx:
         return []
 
     def create_order(self, **kw):
-        return {"id": "stop"}
+        return {"id": "stop", "status": "open", "type": kw["type"], "side": "sell", "amount": float(kw["amount"]), "remaining": float(kw["amount"]), "price": kw.get("price"), "stopPrice": (kw.get("params") or {}).get("stopPrice")}
 
 
 class ExecutorAllocationCap(unittest.TestCase):

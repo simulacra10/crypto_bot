@@ -88,9 +88,11 @@ class FakeEx:
     def create_order(self, symbol, type, side, amount, price=None, params=None):
         self.orders.append({"type": type, "side": side, "amount": amount, "price": price,
                             "params": params})
-        self.open_orders.append({"id": f"o{len(self.orders)}",
+        self.open_orders.append({"id": f"o{len(self.orders)}", "side": side, "type": type,
+                                 "amount": float(amount), "remaining": float(amount),
+                                 "price": price, "stopPrice": (params or {}).get("stopPrice"),
                                  "clientOrderId": (params or {}).get("newClientOrderId")})
-        return {"id": f"o{len(self.orders)}"}
+        return {"id": f"o{len(self.orders)}", "status": "open", "type": type, "side": "sell", "amount": float(amount), "remaining": float(amount), "price": price, "stopPrice": (params or {}).get("stopPrice")}
 
 
 class ParseOpen(unittest.TestCase):
@@ -394,6 +396,7 @@ class Flows(StoreCase):
                                 "info": {"type": "STOP_LOSS_LIMIT"}}]
         self.ex.create_market_sell_order = lambda sym, qty, params=None: {
             "status": "closed", "filled": qty / 2, "cost": qty / 2 * self.ex.price}
+        self.ex.balance = {**self.ex.balance, "PEPE": {"total": 1_000_000, "free": 1_000_000}}
         pos = ss.load()["positions"][PEPE]
         asyncio.run(main._spec_sell(PEPE, pos, 2_000_000, self.ex.price, "test"))
         left = ss.load()["positions"][PEPE]

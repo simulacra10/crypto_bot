@@ -46,6 +46,7 @@ class Ex:
     def __init__(self, open_orders=(), fill_ratio=1.0, price=100.0):
         self.open_orders = list(open_orders)
         self.fill_ratio, self.price = fill_ratio, price
+        self.held = sum(float(o.get("amount") or 0) for o in self.open_orders) or 10.0
         self.cancelled, self.created, self.sells, self.buys = [], [], [], []
         self.markets = {SOL: {"limits": {"cost": {"min": 5.0}, "amount": {"min": 0.001}}}}
 
@@ -57,6 +58,13 @@ class Ex:
 
     def fetch_open_orders(self, symbol):
         return list(self.open_orders)
+
+    def fetch_ticker(self, symbol):
+        return {"last": self.price}
+
+    def fetch_balance(self):           # what's left after the sells so far
+        held = max(0.0, self.held - sum(s * self.fill_ratio for s in self.sells))
+        return {"SOL": {"total": held, "free": held}}
 
     def cancel_order(self, oid, symbol):
         self.cancelled.append(oid)
@@ -74,7 +82,11 @@ class Ex:
 
     def create_order(self, symbol, type, side, amount, price=None, params=None):
         self.created.append({"type": type, "amount": float(amount), "params": params or {}})
-        return {"id": f"new-{len(self.created)}"}
+        self.open_orders.append({**stop(f"new-{len(self.created)}", float(amount),
+                                        cid=(params or {}).get("newClientOrderId"),
+                                        trigger=float((params or {}).get("stopPrice") or 0)),
+                                 "type": type, "price": price, "info": {"type": type}})
+        return {"id": f"new-{len(self.created)}", "status": "open", "type": type, "side": "sell", "amount": float(amount), "remaining": float(amount), "price": price, "stopPrice": (params or {}).get("stopPrice")}
 
 
 class OnlyOwnOrdersAreCancelled(unittest.TestCase):
@@ -95,7 +107,7 @@ class OnlyOwnOrdersAreCancelled(unittest.TestCase):
     def test_placing_a_stop_keeps_your_order_and_tags_the_new_one(self):
         executor._place_exit_orders(self.ex, SOL, 2.0, 90.0)
         self.assertEqual([o["id"] for o in self.ex.open_orders],
-                         ["old-manual", "untagged", "yours"])
+                         ["old-manual", "untagged", "yours", "new-1"])
         self.assertTrue(self.ex.created[-1]["params"]["newClientOrderId"].startswith("cbot-sl-"))
         self.assertLessEqual(len(self.ex.created[-1]["params"]["newClientOrderId"]), 36)
 

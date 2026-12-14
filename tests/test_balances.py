@@ -93,7 +93,7 @@ class LockingExchange:
         trigger = float((params or {})["stopPrice"])
         self.created.append({"type": type, "amount": float(amount), "stopPrice": trigger})
         self.open_orders.append(self._stop(float(amount), trigger, f"stop-{len(self.created)}"))
-        return {"id": f"stop-{len(self.created)}"}
+        return {**self.open_orders[-1], "status": "open"}
 
     def amount_to_precision(self, symbol, qty):
         return f"{math.floor(qty * 1e6) / 1e6:.6f}"

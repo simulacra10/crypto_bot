@@ -226,6 +226,12 @@ def parse_open(args: list[str]) -> tuple[str, float, float | None, float | None]
     return base, usd, stop, tp
 
 
+def stop_type_for(market: dict) -> str:
+    """A market stop where the pair allows it, else a stop-limit."""
+    order_types = ((market.get("info") or {}).get("orderTypes")) or []
+    return "STOP_LOSS" if "STOP_LOSS" in order_types else "STOP_LOSS_LIMIT"
+
+
 def check_open(exchange, base: str, usd: float, stop_pct: float | None,
                tp_pct: float | None, core_value: float, usdt_free: float) -> SpecPlan:
     """Every code-level check before a spec buy. Raises ValueError with the reason."""
@@ -280,10 +286,9 @@ def check_open(exchange, base: str, usd: float, stop_pct: float | None,
     if stop_pct is None:
         warnings.append("no stop: this position can go to zero (your budget caps the loss)")
 
-    order_types = ((market.get("info") or {}).get("orderTypes")) or []
     stop_type = None
     if stop_pct is not None:
-        stop_type = "STOP_LOSS" if "STOP_LOSS" in order_types else "STOP_LOSS_LIMIT"
+        stop_type = stop_type_for(market)
         if stop_type == "STOP_LOSS_LIMIT":
             warnings.append(f"{symbol} only allows stop-limit orders: the stop's limit sits "
                             f"{config.SPEC_STOP_LIMIT_GAP:.0%} under the trigger and may not "

@@ -22,6 +22,7 @@ import account
 import config
 import executor
 import main
+import risk_manager
 import spec_sleeve as ss
 
 ETH = "ETH/USDT"
@@ -48,6 +49,7 @@ class Ex:
         self.cancel_went_through = True   # …after cancelling anyway (a lost reply)
         self.stop_lookup = None           # fetch_order by id: status, or an exception
         self.reject_stops = False
+        self.fill_ratio = 1.0             # how much of a market order fills
         self.markets = {ETH: {"limits": {"amount": {"min": 0.0001}, "cost": {"min": 5.0}},
                               "info": {"orderTypes": ["MARKET", "STOP_LOSS_LIMIT"]}}}
 
@@ -72,7 +74,8 @@ class Ex:
         params = params or {}
         if self.reject_stops:
             raise ccxt.InvalidOrder("-2010 Stop price would trigger immediately")
-        o = {"id": f"n{len(self.placed)}", "clientOrderId": params.get("newClientOrderId"),
+        o = {"id": f"n{len(self.placed)}", "status": "open",
+             "clientOrderId": params.get("newClientOrderId"),
              "side": side, "amount": amount, "remaining": amount, "type": type,
              "stopPrice": params.get("stopPrice"), "price": price}
         self.placed.append(o)
@@ -94,6 +97,7 @@ class Ex:
         self.sent.append(params or {})
         self.log.append(("send", side))
         cid = (params or {}).get("newClientOrderId")
+        qty *= self.fill_ratio
         if self.execute:
             sign = 1 if side == "buy" else -1
             self.eth += sign * qty
@@ -117,6 +121,8 @@ class Ex:
         if oid is not None:                       # a stop, by its order id
             if isinstance(self.stop_lookup, Exception):
                 raise self.stop_lookup
+            if self.stop_lookup is None:          # a resting stop, as it is
+                return next(dict(o, status="open") for o in self.stops if o["id"] == oid)
             return {"id": oid, "status": self.stop_lookup}
         if self.lookup_error:
             raise self.lookup_error
@@ -467,7 +473,7 @@ class ProtectionSurvives(Harness):
         self.ex.reject_stops = True
         asyncio.run(main._dispatch(self.buy(), lambda r: None))
         refusal = asyncio.run(main._settle_orders())
-        self.assertIn("fill is recorded", refusal)
+        self.assertIn("stop-loss not in place", refusal)
         self.assertEqual(len(executor.JOURNAL.all()), 1)
 
     def test_a_sell_whose_remainder_lost_its_stop_keeps_a_task(self):
@@ -478,12 +484,24 @@ class ProtectionSurvives(Harness):
         task = executor.JOURNAL.all()[r["journal_id"]]
         self.assertAlmostEqual(task["cover"]["qty"], 0.6)
 
-    def test_a_later_whole_position_stop_replaces_the_task(self):
-        self.ex.reject_stops = True
-        asyncio.run(main._dispatch(self.buy(), lambda r: None))
-        self.ex.reject_stops = False
-        asyncio.run(main._dispatch(self.buy(existing=1.02), lambda r: None))
-        self.assertEqual(executor.JOURNAL.all(), {})
+    def owe(self, stop):
+        self.journal("cbot-buy-owed", side="buy", book="core", booked=True,
+                     cover=executor.make_cover(1.0, stop, whole=True))
+
+    def sell_half(self):
+        return asyncio.run(main._dispatch(
+            lambda: executor.take_profit_sell(self.ex, ETH, 0.5, 2000.0, 2500.0), None))
+
+    def test_a_later_stop_clears_a_task_only_if_it_covers_it(self):
+        self.owe(2100.0)
+        self.sell_half()        # the 2000 stop is put back over the 0.5 left: too loose
+        self.assertIn("cbot-buy-owed", executor.JOURNAL.all(),
+                      "before: any later whole-position stop cleared it, unchecked")
+        executor.JOURNAL = executor.MemoryJournal()
+        self.ex = Ex()
+        self.owe(2000.0)
+        self.sell_half()        # covers all that's held now
+        self.assertNotIn("cbot-buy-owed", executor.JOURNAL.all())
 
     def test_the_cover_is_journaled_before_the_stop_is_placed(self):
         """A crash between fill and stop leaves the exact cover, not a guess."""
@@ -530,8 +548,10 @@ class StrictVerification(Harness):
         cover = executor.make_cover(1.0, 2000.0)
         self.ex.stops[0]["stopPrice"] = 1500.0
         self.assertIn("covers 0", executor.protection_gap(self.ex, ETH, cover))
-        self.ex.stops[0]["stopPrice"] = 1990.0     # within 1%: fine
+        self.ex.stops[0].update(stopPrice=1990.0, price=1985.0)   # within 1%: fine
         self.assertIsNone(executor.protection_gap(self.ex, ETH, cover))
+        self.ex.stops[0]["price"] = 1990.0         # but no room under it to fill
+        self.assertIsNotNone(executor.protection_gap(self.ex, ETH, cover))
 
     def test_a_recovered_buy_covers_the_position_not_the_whole_balance(self):
         self.ex.eth = 5.02                      # 5 ETH that aren't the sleeve's
@@ -548,6 +568,404 @@ class StrictVerification(Harness):
         self.assertIn("already under the stop", refusal)
         self.assertEqual(len(self.positions) + len(ss.load()["positions"]), 1,
                          "the fill is booked; only protection is owed")
+
+
+class ProtectionTogether(Harness):
+    """Fourth audit, finding 1: one coin's protection tasks are settled
+    together, so a later task's stop can't replace one an earlier task was
+    cleared for."""
+
+    def task(self, cid, qty, stop):
+        self.journal(cid, side="buy", book="core", booked=True,
+                     cover=executor.make_cover(qty, stop, "STOP_LOSS_LIMIT", 0.001, whole=True))
+
+    def bot_stops(self):
+        return [(float(o["amount"]), float(o["stopPrice"])) for o in self.ex.stops
+                if executor.is_bot_order(o)]
+
+    def test_two_tasks_end_with_one_stop_that_satisfies_both(self):
+        self.ex.eth, self.ex.stops = 10.0, []
+        self.task("cbot-buy-a", 10.0, 2000.0)
+        self.task("cbot-buy-b", 5.0, 2100.0)
+        self.assertIsNone(asyncio.run(main._settle_orders()))
+        self.assertEqual(self.bot_stops(), [(10.0, 2100.0)],
+                         "before: 5 @ 2100 replaced 10 @ 2000 and both were cleared")
+        self.assertEqual(executor.JOURNAL.all(), {})
+
+    def test_either_order_gives_the_same_stop(self):
+        self.ex.eth, self.ex.stops = 10.0, []
+        self.task("cbot-buy-b", 5.0, 2100.0)
+        self.task("cbot-buy-a", 10.0, 2000.0)
+        asyncio.run(main._settle_orders())
+        self.assertEqual(self.bot_stops(), [(10.0, 2100.0)])
+
+    def test_none_is_cleared_unless_all_are_covered(self):
+        self.ex.eth, self.ex.stops = 10.0, []
+        self.task("cbot-buy-a", 10.0, 2000.0)
+        self.task("cbot-buy-b", 5.0, 2100.0)
+        real = executor.protect
+        with mock.patch.object(executor, "protect",
+                               lambda ex, sym, cover: real(ex, sym, {**cover, "qty": 5.0})):
+            self.assertIsNotNone(asyncio.run(main._settle_orders()))
+        self.assertEqual(set(executor.JOURNAL.all()), {"cbot-buy-a", "cbot-buy-b"})
+
+    def test_a_recovered_fill_joins_the_coins_other_tasks(self):
+        self.ex.eth, self.ex.stops = 10.0, []
+        self.task("cbot-buy-a", 10.0, 2000.0)
+        self.journal("cbot-buy-c", side="buy", book="spec", cost=50.0, stop_pct=0.16,
+                     stop_type="STOP_LOSS_LIMIT", existing=9.98)
+        self.executed("cbot-buy-c", "buy", 0.02)       # stop 2100, over all 10 ETH
+        self.assertIsNone(asyncio.run(main._settle_orders()))
+        self.assertEqual(self.bot_stops(), [(10.0, 2100.0)])
+
+
+class BuysPausedWhileOwed(Harness):
+    """Fifth audit, finding 3: while a coin owes a stop-loss, the running
+    bot doesn't add to it; exits still work."""
+
+    def setUp(self):
+        super().setUp()
+        self.journal("cbot-buy-owed", side="buy", book="core", booked=True,
+                     cover=executor.make_cover(1.0, 2100.0, whole=True))
+
+    def test_a_buy_of_that_coin_is_refused_before_anything_is_sent(self):
+        r = executor.spec_buy(self.ex, ETH, 50.0, 2500.0, 0.2, "STOP_LOSS_LIMIT", 1.0)
+        self.assertFalse(r["success"])
+        self.assertFalse(r["submitted"])
+        self.assertIn("stop-loss still owed", r["error"])
+        self.assertNotIn(("send", "buy"), self.ex.log)
+        self.assertEqual(list(executor.JOURNAL.all()), ["cbot-buy-owed"])
+
+    def test_an_unsettled_order_pauses_buys_too(self):
+        executor.JOURNAL = executor.MemoryJournal()
+        self.journal("cbot-sell-x", side="sell", book="core")
+        r = executor.spec_buy(self.ex, ETH, 50.0, 2500.0, 0.2, "STOP_LOSS_LIMIT", 1.0)
+        self.assertFalse(r["submitted"])
+
+    def test_other_coins_and_sells_still_trade(self):
+        executor.JOURNAL.put("cbot-buy-other", {"symbol": "SOL/USDT", "side": "buy",
+                                                "booked": True, "cover": None})
+        executor.JOURNAL.drop("cbot-buy-owed")
+        r = executor.spec_buy(self.ex, ETH, 50.0, 2500.0, 0.2, "STOP_LOSS_LIMIT", 1.0)
+        self.assertTrue(r["success"], r["error"])
+        self.journal("cbot-buy-owed", side="buy", book="core", booked=True,
+                     cover=executor.make_cover(1.0, 2100.0, whole=True))
+        self.assertTrue(executor.take_profit_sell(self.ex, ETH, 0.5, 2000.0, 2500.0)["success"])
+
+
+class ExistingCoverKept(Harness):
+    """Fifth audit, finding 1: recovery never shrinks a stop, and waits for
+    the coin's unsettled orders."""
+
+    def test_a_smaller_tighter_task_keeps_the_larger_stops_quantity(self):
+        self.ex.eth = 10.0
+        self.ex.stops[0].update(amount=10.0, remaining=10.0)        # 10 @ 2000
+        self.journal("cbot-buy-5", side="buy", book="core", booked=True,
+                     cover=executor.make_cover(5.0, 2100.0, whole=True))
+        self.assertIsNone(asyncio.run(main._settle_orders()))
+        stops = [(float(o["amount"]), float(o["stopPrice"])) for o in self.ex.stops]
+        self.assertEqual(stops, [(10.0, 2100.0)], "before: 5 @ 2100 replaced 10 @ 2000")
+
+    def test_a_stop_market_stays_a_stop_market(self):
+        self.ex.markets[ETH]["info"]["orderTypes"].append("STOP_LOSS")
+        self.ex.stops[0].update(type="STOP_LOSS", price=None)
+        self.journal("cbot-buy-t", side="buy", book="core", booked=True,
+                     cover=executor.make_cover(1.0, 2100.0, whole=True))
+        asyncio.run(main._settle_orders())
+        self.assertEqual([o["type"] for o in self.ex.stops], ["STOP_LOSS"])
+
+    def test_the_coins_stop_waits_for_its_unsettled_sell(self):
+        self.journal("cbot-buy-5", side="buy", book="core", booked=True,
+                     cover=executor.make_cover(1.0, 2100.0, whole=True))
+        self.journal("cbot-sell-open", side="sell", book="core")
+        self.ex.book["cbot-sell-open"] = {"id": "x1", "clientOrderId": "cbot-sell-open",
+                                          "side": "sell", "status": "open", "filled": 0.0}
+        refusal = asyncio.run(main._settle_orders())
+        self.assertIn("waiting for cbot-sell-open", refusal)
+        self.assertEqual(self.ex.placed, [], "no stop replaced while the sell is open")
+
+
+class PartialExitRemainder(Harness):
+    """Fifth audit, finding 2: a partial exit with no stop to put back."""
+
+    def setUp(self):
+        super().setUp()
+        self.ex.stops, self.ex.eth = [], 10.0
+        self.ex.fill_ratio = 0.4
+
+    def sell(self, **kw):
+        return asyncio.run(main._dispatch(
+            lambda: executor.take_profit_sell(self.ex, ETH, 10.0, 2000.0, 2500.0, **kw), None))
+
+    def test_no_known_stop_is_not_called_protected(self):
+        r = self.sell()
+        self.assertTrue(r["partial"])
+        self.assertFalse(r["protected"], "before: protected=True with no stop anywhere")
+        self.assertTrue(executor.JOURNAL.all()[r["journal_id"]]["booked"])
+
+    def test_the_positions_own_stop_is_placed_on_what_is_left(self):
+        r = self.sell(remainder_stop={"stop_price": 2000.0, "stop_type": "STOP_LOSS_LIMIT",
+                                      "limit_gap": 0.03})
+        self.assertTrue(r["protected"])
+        self.assertEqual([(float(o["amount"]), o["stopPrice"]) for o in self.ex.stops],
+                         [(6.0, 2000.0)])
+        self.assertEqual(executor.JOURNAL.all(), {})
+
+    def test_a_position_opened_without_a_stop_needs_none(self):
+        r = self.sell(needs_stop=False)
+        self.assertTrue(r["protected"])
+        self.assertEqual(self.ex.placed, [])
+
+
+class Crash(BaseException):
+    """The process dying mid-operation (not an error anything catches)."""
+
+
+class RemainderSizedToThePosition(Harness):
+    """Sixth audit, finding 1: a partial exit covers the whole remainder,
+    not just what the old stop covered."""
+
+    def setUp(self):
+        super().setUp()
+        self.ex.eth = 10.0
+        self.ex.stops[0].update(amount=5.0, remaining=5.0)     # covers 5 of 10
+        self.ex.fill_ratio = 0.4
+
+    def sell(self):
+        return asyncio.run(main._dispatch(
+            lambda: executor.take_profit_sell(self.ex, ETH, 10.0, 2000.0, 2500.0), None))
+
+    def test_the_six_left_get_a_six_unit_stop(self):
+        r = self.sell()
+        self.assertTrue(r["protected"])
+        self.assertEqual([float(o["amount"]) for o in self.ex.stops if
+                          executor.is_bot_order(o)], [6.0], "before: 1 of the 6")
+        self.assertEqual(executor.JOURNAL.all(), {})
+
+    def test_if_six_cant_be_covered_it_isnt_called_protected(self):
+        self.ex.reject_stops = True
+        r = self.sell()
+        self.assertFalse(r["protected"])
+        task = executor.JOURNAL.all()[r["journal_id"]]
+        self.assertEqual(task["cover"]["qty"], 6.0)
+
+
+class RemainderSurvivesACrash(Harness):
+    """Finding 2: what the remainder needs is journaled before the sell."""
+
+    def crash_after_the_fill(self, **kw):
+        self.ex.stops, self.ex.eth, self.ex.fill_ratio = [], 10.0, 0.4
+        with mock.patch.object(executor, "remainder_cover", side_effect=Crash):
+            with self.assertRaises(Crash):
+                executor.take_profit_sell(self.ex, ETH, 10.0, 2000.0, 2500.0, book="spec", **kw)
+        self.ex.fill_ratio = 1.0
+        ss.record_open(ETH, 10.0, 20000.0, 0.2, None)
+
+    def test_recovery_places_the_positions_stop_on_the_remainder(self):
+        self.crash_after_the_fill(remainder_stop={"stop_price": 1600.0,
+                                                  "stop_type": "STOP_LOSS_LIMIT",
+                                                  "limit_gap": 0.03})
+        entry = next(iter(executor.JOURNAL.all().values()))
+        self.assertEqual((entry["position_qty"], entry["needs_stop"]), (10.0, True))
+        self.assertIsNone(asyncio.run(main._settle_orders()))
+        self.assertEqual([(float(o["amount"]), o["stopPrice"]) for o in self.ex.stops],
+                         [(6.0, 1600.0)])
+        self.assertAlmostEqual(ss.load()["positions"][ETH]["qty"], 6.0, msg="fill booked")
+
+    def test_with_no_stop_known_it_stays_for_you_to_settle(self):
+        self.crash_after_the_fill()
+        refusal = asyncio.run(main._settle_orders())
+        self.assertIn("check the position's stop by hand", refusal,
+                      "before: the fill was booked and the entry cleared")
+        self.assertEqual(len(executor.JOURNAL.all()), 1)
+
+    def test_a_position_opened_without_a_stop_needs_none_after_a_crash(self):
+        self.crash_after_the_fill(needs_stop=False)
+        self.assertIsNone(asyncio.run(main._settle_orders()))
+        self.assertEqual(self.ex.placed, [])
+
+
+class MergedTargetIsDurable(Harness):
+    """Finding 3: the merged target is journaled before the old stop goes."""
+
+    def setUp(self):
+        super().setUp()
+        self.ex.eth = 10.0
+        self.ex.stops[0].update(amount=10.0, remaining=10.0)   # 10 @ 2000
+        self.journal("cbot-buy-5", side="buy", book="core", booked=True,
+                     cover=executor.make_cover(5.0, 2100.0, whole=True))
+
+    def test_a_failed_replacement_is_retried_at_full_size(self):
+        self.ex.reject_stops = True
+        self.assertIsNotNone(asyncio.run(main._settle_orders()))
+        self.assertEqual(self.ex.stops, [], "the old stop was cancelled")
+        self.assertEqual(executor.JOURNAL.all()["cbot-buy-5"]["cover"]["qty"], 10.0)
+        self.ex.reject_stops = False
+        self.assertIsNone(asyncio.run(main._settle_orders()))
+        self.assertEqual([(float(o["amount"]), o["stopPrice"]) for o in self.ex.stops],
+                         [(10.0, 2100.0)], "before: retried as 5 and cleared")
+
+    def test_nothing_is_cancelled_if_the_target_cant_be_saved(self):
+        real_put = executor.JOURNAL.put
+
+        def put(cid, e):
+            if e.get("cover", {}).get("qty") == 10.0:
+                raise RuntimeError("database down")
+            real_put(cid, e)
+        executor.JOURNAL.put = put
+        self.assertIsNotNone(asyncio.run(main._settle_orders()))
+        self.assertEqual([o["id"] for o in self.ex.stops], ["s1"])
+
+
+class SameRemainderEitherWay(Harness):
+    """Seventh audit: a sell that completes and the same sell recovered
+    after a crash leave the same protection — one rule, a fresh balance."""
+
+    def close_4_of_10(self, crash=False, held_after=6.0):
+        """A spec close that submits 4 of a tracked 10 (the balance said 4
+        were sellable) and fills all 4; no stop known for the rest."""
+        self.ex.stops, self.ex.eth = [], 4.0 + held_after
+        call = lambda: executor.take_profit_sell(self.ex, ETH, 4.0, 2000.0, 2500.0,
+                                                 book="spec", position_qty=10.0)
+        if not crash:
+            return asyncio.run(main._dispatch(call, None))
+        with mock.patch.object(executor, "remainder_need", side_effect=Crash):
+            with self.assertRaises(Crash):
+                call()
+        ss.record_open(ETH, 10.0, 20000.0, 0.2, None)
+        return asyncio.run(main._settle_orders())
+
+    def test_a_full_fill_that_leaves_six_held_is_not_called_protected(self):
+        r = self.close_4_of_10()
+        self.assertFalse(r["protected"], "before: protected=True, judged on 4 − 4")
+        self.assertIsNone(executor.JOURNAL.all()[r["journal_id"]]["cover"])
+
+    def test_recovery_agrees(self):
+        self.assertIn("by hand", self.close_4_of_10(crash=True))
+
+    def test_nothing_held_after_means_nothing_to_protect_either_way(self):
+        r = self.close_4_of_10(held_after=0.0)          # the tracked 10 was stale
+        self.assertTrue(r["protected"])
+        self.assertEqual(executor.JOURNAL.all(), {})
+        executor.JOURNAL = executor.MemoryJournal()
+        self.assertIsNone(self.close_4_of_10(crash=True, held_after=0.0))
+
+    def trim(self, crash=False):
+        """A core trim of a 10 ETH position whose stop is a stop-market at
+        2450; the trim's own new long stop would be a looser 2400 stop-limit."""
+        self.ex.eth = 10.0
+        self.ex.markets[ETH]["info"]["orderTypes"].append("STOP_LOSS")
+        self.ex.stops[0].update(type="STOP_LOSS", price=None, stopPrice=2450.0,
+                                amount=10.0, remaining=10.0)
+        risk = risk_manager.TradeRisk(
+            recommended_usd=2500.0, stop_loss_price=2600.0, take_profit_price=0.0,
+            trailing_stop_distance=100.0, risk_reward_ratio=2.0, kelly_fraction=0.0,
+            atr_multiplier=1.0, position_rationale="test")
+        call = lambda: executor.execute(self.ex, {"action": "sell", "confidence": 0.7},
+                                        {"symbol": ETH, "price": 2500.0},
+                                        {"usdt": 100.0, "btc": 10.0})
+        with mock.patch.object(risk_manager, "assess_trade", return_value=risk):
+            if not crash:
+                return asyncio.run(main._dispatch(call, None))
+            with mock.patch.object(executor, "remainder_need", side_effect=Crash):
+                with self.assertRaises(Crash):
+                    call()
+            self.positions = []
+            return asyncio.run(main._settle_orders())
+
+    def stops(self):
+        return [(o["type"], o["stopPrice"]) for o in self.ex.stops]
+
+    def test_a_trim_keeps_the_stronger_stop_it_released(self):
+        r = self.trim()
+        self.assertTrue(r["success"], r["error"])
+        self.assertTrue(r["protected"])
+        self.assertEqual(self.stops(), [("STOP_LOSS", 2450.0)],
+                         "before: a STOP_LOSS_LIMIT at 2400 replaced it")
+
+    def test_a_recovered_trim_leaves_the_same_stop(self):
+        self.assertIsNone(self.trim(crash=True))
+        self.assertEqual(self.stops(), [("STOP_LOSS", 2450.0)])
+
+
+class ProtectionNotAssumed(Harness):
+    """Finding 2: a fill keeps its task unless its stop is reported verified."""
+
+    def test_an_incomplete_result_keeps_the_task(self):
+        self.journal("cbot-buy-i", side="buy", book="core", cost=50.0, existing=0.0,
+                     stop_price=2000.0)
+        r = asyncio.run(main._dispatch(
+            lambda: {"success": True, "journal_id": "cbot-buy-i", "btc_amount": 0.02,
+                     "amount_usd": 50.0}, lambda r: None))
+        task = executor.JOURNAL.all()["cbot-buy-i"]
+        self.assertTrue(task["booked"])
+        self.assertAlmostEqual(task["cover"]["qty"], 0.02, msg="worked out from the journal")
+        self.assertTrue(r["success"])
+
+    def test_a_trim_whose_stop_step_raised_keeps_its_task(self):
+        from tests.test_balances import LockingExchange, SellWithRestingStop
+        ex = LockingExchange(btc=0.002, stop_qty=0.002)
+        with mock.patch.object(executor, "_place_exit_orders",
+                               side_effect=RuntimeError("bug after the fill")):
+            r = asyncio.run(main._dispatch(
+                lambda: SellWithRestingStop._sell(None, ex, 0.002), lambda r: None))
+        self.assertTrue(r["success"])
+        self.assertTrue(executor.JOURNAL.all()[r["journal_id"]]["booked"],
+                        "before: a missing flag counted as protected and the entry went")
+
+    def test_a_verified_stop_clears_it(self):
+        r = asyncio.run(main._dispatch(
+            lambda: executor.spec_buy(self.ex, ETH, 50.0, 2500.0, 0.2, "STOP_LOSS_LIMIT", 0.0),
+            lambda r: None))
+        self.assertTrue(r["protected"])
+        self.assertEqual(executor.JOURNAL.all(), {})
+
+
+class StopStrength(Harness):
+    """Finding 3: the stop's type, limit and state are checked, at recovery
+    and when it's placed."""
+
+    def test_a_stop_limit_doesnt_satisfy_a_stop_market_task(self):
+        cover = executor.make_cover(1.0, 2000.0, "STOP_LOSS")
+        self.assertIn("stop-market", executor.protection_gap(self.ex, ETH, cover))
+        self.ex.stops[0]["type"] = "STOP_LOSS"
+        self.assertIsNone(executor.protection_gap(self.ex, ETH, cover))
+
+    def test_a_stop_market_satisfies_a_stop_limit_task(self):
+        self.ex.stops[0].update(type="STOP_LOSS", price=None)
+        self.assertIsNone(executor.protection_gap(self.ex, ETH, executor.make_cover(1.0, 2000.0)))
+
+    def test_a_stop_limit_with_less_room_than_asked_doesnt_count(self):
+        cover = executor.make_cover(1.0, 2000.0, "STOP_LOSS_LIMIT", 0.03)
+        self.ex.stops[0]["price"] = 1990.0              # 0.5% under, 3% asked
+        self.assertIn("room to fill", executor.protection_gap(self.ex, ETH, cover))
+        self.ex.stops[0]["price"] = 1940.0
+        self.assertIsNone(executor.protection_gap(self.ex, ETH, cover))
+
+    def test_a_partly_filled_stop_counts_only_what_remains(self):
+        self.ex.stops[0]["remaining"] = 0.4
+        self.assertIn("covers 0.4 of 1", executor.protection_gap(
+            self.ex, ETH, executor.make_cover(1.0, 2000.0)))
+
+    def test_a_stop_that_isnt_resting_after_placement_isnt_protection(self):
+        self.ex.stops = []
+        real = self.ex.create_order
+
+        def placed_then_gone(**kw):
+            o = real(**kw)
+            self.ex.stops.remove(o)
+            return {"id": o["id"]}                       # an ACK, as Binance sends
+        self.ex.create_order = placed_then_gone
+        self.ex.stop_lookup = "expired"
+        r = executor.spec_buy(self.ex, ETH, 50.0, 2500.0, 0.2, "STOP_LOSS_LIMIT", 0.0)
+        self.assertFalse(r["protected"], "before: protected once create_order returned")
+
+    def test_an_acknowledged_stop_is_read_back(self):
+        self.ex.stops = []
+        real = self.ex.create_order
+        self.ex.create_order = lambda **kw: {"id": real(**kw)["id"]}
+        r = executor.spec_buy(self.ex, ETH, 50.0, 2500.0, 0.2, "STOP_LOSS_LIMIT", 0.0)
+        self.assertTrue(r["protected"])
 
 
 class AmbiguousCancel(unittest.TestCase):

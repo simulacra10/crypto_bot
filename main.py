@@ -172,8 +172,9 @@ async def _dispatch(call, book=None) -> dict:
     A fill whose stop-loss isn't in place (rejected, or its old stop's state
     unknown) keeps its entry, in the same transaction, as a protection task:
     marked booked, with the cover it needs. Recovery clears it only once that
-    stop is verified on the exchange. A later whole-position stop on the same
-    coin that is in place replaces such tasks.
+    stop is verified on the exchange. When this fill's own stop is verified,
+    the coin's other tasks are checked against what's resting now, and each
+    that is covered is cleared (_clear_covered_tasks).
     """
     async def run():
         result = await asyncio.to_thread(call)
@@ -191,6 +192,12 @@ async def _dispatch(call, book=None) -> dict:
                 raise
             await _halt_unbooked(result, exc)
             raise BookingFailed(f"{result.get('action')} filled but not recorded: {exc}") from exc
+        if cid and result.get("protected") is True and (entry or {}).get("symbol"):
+            try:
+                await asyncio.to_thread(_clear_covered_tasks, entry["symbol"])
+            except Exception as exc:        # they stay; the next start checks them
+                logger.warning("Couldn't check %s's other protection tasks: %s",
+                               entry["symbol"], exc)
         return result
 
     task = asyncio.ensure_future(run())
@@ -200,17 +207,48 @@ async def _dispatch(call, book=None) -> dict:
 
 
 def _keep_protection_task(cid: str, entry: dict, result: dict) -> None:
-    """Inside _dispatch's transaction, after booking a fill."""
+    """Inside _dispatch's transaction, after booking a fill. The task is
+    cleared only when the executor explicitly reports the stop verified (or
+    not needed): a result without that — the stop work raised partway —
+    keeps it, with the cover worked out from the journal if need be."""
     cover = result.get("cover") or entry.get("cover")
-    if not result.get("protected", True):
+    if result.get("protected") is not True:
+        if not cover and result.get("btc_amount"):
+            cover = executor.recovery_cover(
+                entry, float(result["btc_amount"]),
+                float(result.get("amount_usd") or 0) / float(result["btc_amount"]))
         executor.JOURNAL.put(cid, {**entry, "booked": True, "cover": cover,
                                    "ts": int(time.time())})
         logger.error("%s: fill recorded, stop-loss not in place — kept as a protection "
-                     "task (%s)", entry.get("symbol"), cid)
-    elif cover and cover.get("whole"):
-        for other, e in executor.JOURNAL.all().items():
-            if e.get("booked") and e.get("symbol") == entry.get("symbol"):
-                executor.JOURNAL.drop(other)      # this stop covers the whole position
+                     "task (%s); buys of it are paused", entry.get("symbol"), cid)
+
+
+def _coin_entries(symbol: str) -> tuple[dict[str, dict], list[str]]:
+    """This coin's protection tasks, and its entries that aren't (orders not
+    settled, or left by the previous version)."""
+    tasks, pending = {}, []
+    for cid, e in executor.JOURNAL.all().items():
+        if e.get("symbol") != symbol:
+            continue
+        if e.get("booked") and e.get("book") != "legacy":
+            tasks[cid] = e
+        else:
+            pending.append(cid)
+    return tasks, pending
+
+
+def _clear_covered_tasks(symbol: str) -> list[str]:
+    """Drop each of the coin's protection tasks that what's resting on the
+    exchange now covers — checked, never assumed. Nothing is cleared while
+    one of the coin's orders is unsettled. Returns the ids cleared."""
+    tasks, pending = _coin_entries(symbol)
+    if pending:
+        return []
+    cleared = [cid for cid, t in tasks.items() if t.get("cover")
+               and executor.protection_gap(exchange, symbol, t["cover"]) is None]
+    for cid in cleared:
+        executor.JOURNAL.drop(cid)
+    return cleared
 
 
 async def _halt_unbooked(result: dict, exc: Exception) -> None:
@@ -267,36 +305,79 @@ def _book_recovered(cid: str, e: dict, filled: float, cost: float) -> None:
 
 
 def _recover_one(cid: str, e: dict) -> tuple[bool, str]:
-    """Settle one journal entry: (settled?, what happened)."""
+    """Settle one interrupted order: (settled?, what happened). Its fill is
+    booked; the stop-loss its position should have becomes a protection task
+    (booked, with its cover) for _protect_positions — never placed here, as
+    one coin's tasks must be placed and verified together."""
     symbol = e["symbol"]
     if e.get("book") == "legacy":
         return _recover_legacy(cid, e)
-    if e.get("booked"):                 # fill recorded; its stop-loss wasn't verified
-        if not e.get("cover"):
-            return False, ("its fill is recorded, but not the stop-loss it needs — "
-                           "check the position's stop by hand")
-        gap = executor.protect(exchange, symbol, e["cover"])
-        if gap:
-            return False, f"its fill is recorded; {gap}"
-        executor.JOURNAL.drop(cid)
-        return True, "its stop-loss is now in place"
-
     order = executor.lookup_order(exchange, symbol, cid)       # raises → unsettled
     if order is not None and not executor.is_final(order):
         return False, f"still {order.get('status')} on {config.EXCHANGE_NAME}"
     filled, cost = (executor.fill_amounts(exchange, order, symbol, e["side"])
                     if order is not None else (0.0, 0.0))
-    cover = executor.recovery_cover(e, filled, cost / filled if filled else None)
-    gap = executor.protect(exchange, symbol, cover)
+    cover, blind = executor.recovery_need(e, filled, cost / filled if filled else None,
+                                          exchange)
     with db.atomic():
         if executor.JOURNAL.drop(cid):             # booked by nobody else
             if filled > 0:
                 _book_recovered(cid, e, filled, cost)
-            if gap:                                # booked; protection still owed
+            if cover or blind:     # its stop is checked with the rest (blind: by hand)
                 executor.JOURNAL.put(cid, {**e, "booked": True, "cover": cover})
-    did = (f"filled {filled:.8g} for ${cost:.2f} — now recorded" if filled > 0
-           else "never filled — nothing to record")
-    return (False, f"{did}; {gap}") if gap else (True, did)
+    return True, (f"filled {filled:.8g} for ${cost:.2f} — now recorded" if filled > 0
+                  else "never filled — nothing to record")
+
+
+def _protect_positions() -> tuple[list[str], list[str]]:
+    """Every protection task, one coin at a time: place ONE stop that
+    satisfies all of that coin's tasks together (executor.combine_covers),
+    then verify each task against what's resting, and clear them only if
+    all pass. Settled one by one, a later task's stop replaced the stop an
+    earlier one had just been cleared for. Returns (done, unsettled) lines."""
+    coins = {e["symbol"] for e in executor.JOURNAL.all().values()
+             if e.get("booked") and e.get("book") != "legacy"}
+    done, unsettled = [], []
+    for symbol in sorted(coins):
+        tasks, pending = _coin_entries(symbol)
+        if pending:     # a stop placed now could be the one that order's fill changes
+            unsettled.append(f"{symbol}: stop-loss not checked yet — waiting for "
+                             f"{', '.join(pending)} to settle first")
+            continue
+        blind = [cid for cid, t in tasks.items() if not t.get("cover")]
+        for cid in blind:
+            unsettled.append(f"{symbol} order {cid}: its fill is recorded, but not the "
+                             f"stop-loss it needs — check the position's stop by hand")
+        tasks = {cid: t for cid, t in tasks.items() if t.get("cover")}
+        if not tasks:
+            continue
+        names = ", ".join(tasks)
+
+        def save(target, tasks=tasks):
+            # before any stop is cancelled: every task now asks for the whole
+            # merged target, so a failed replacement can't be retried smaller
+            with db.atomic():
+                for cid, t in tasks.items():
+                    t["cover"] = target
+                    executor.JOURNAL.put(cid, t)
+        try:
+            executor.protect(exchange, symbol,
+                             executor.combine_covers([t["cover"] for t in tasks.values()]),
+                             save=save)
+            gaps = {cid: executor.protection_gap(exchange, symbol, t["cover"])
+                    for cid, t in tasks.items()}
+        except Exception as exc:
+            unsettled.append(f"{symbol} ({names}): couldn't check its stop-loss ({exc})")
+            continue
+        missing = {cid: g for cid, g in gaps.items() if g}
+        if missing:
+            cid, gap = next(iter(missing.items()))
+            unsettled.append(f"{symbol} ({names}): stop-loss not in place — {gap}")
+            continue
+        for cid in tasks:
+            executor.JOURNAL.drop(cid)
+        done.append(f"{symbol}: stop-loss verified ({names})")
+    return done, unsettled
 
 
 def _recover_legacy(cid: str, e: dict) -> tuple[bool, str]:
@@ -323,13 +404,16 @@ def _recover_orders() -> tuple[list[str], list[str]]:
         logger.warning("Moved the previous version's unsettled orders into the journal")
     done, unsettled = [], []
     for cid, e in executor.JOURNAL.all().items():
+        if e.get("booked"):
+            continue                    # protection only: _protect_positions
         what = f"{e.get('side')} {e.get('symbol')} order {cid}"
         try:
             ok, note = _recover_one(cid, e)
         except Exception as exc:
             ok, note = False, f"couldn't check it ({exc})"
         (done if ok else unsettled).append(f"{what}: {note}")
-    return done, unsettled
+    protected, unprotected = _protect_positions()
+    return done + protected, unsettled + unprotected
 
 
 ORDERS_WAIT_SEC = 120
@@ -431,6 +515,18 @@ async def _warn_if_unprotected(result: dict, symbol: str):
             f"A {_esc(sym)} sell cancelled its stop\\-loss and "
             f"{'only partly filled' if result.get('success') else 'failed'}; the stop could "
             f"*not* be put back on the {_esc(sym)} still held\\. Check open orders\\."
+        )
+        return
+    if result.get("remainder_unprotected"):
+        gap = result["remainder_unprotected"]
+        logger.warning("%s sold only partly; what's left has no verified stop-loss: %s", sym, gap)
+        db.log_event("unprotected_position", f"{sym} partial sell left unprotected: {gap}",
+                     "warning", {"symbol": symbol})
+        await notify(
+            f"⚠️ *Position unprotected*\n"
+            f"A {_esc(sym)} sell filled only partly, and what's left has no verified "
+            f"stop\\-loss: {_esc(gap)}\\. Buys of {_esc(sym)} are paused until it's "
+            f"settled: /stop, then /start \\(or see /orders\\)\\."
         )
         return
     if result.get("take_profit"):
@@ -2587,6 +2683,17 @@ async def _spec_close_flow(coin: str) -> None:
     await _spec_sell(symbol, pos, qty, price, reason="closed by you", approved=True)
 
 
+def _spec_remainder_stop(symbol: str, pos: dict, avg: float) -> dict | None:
+    """The stop a spec position was opened with, for what a partial sell
+    leaves: its stop % under the average entry, the pair's stop type."""
+    if pos.get("stop_pct") is None:
+        return None
+    market = (getattr(exchange, "markets", None) or {}).get(symbol) or {}
+    return {"stop_price": avg * (1 - pos["stop_pct"]),
+            "stop_type": spec_sleeve.stop_type_for(market),
+            "limit_gap": config.SPEC_STOP_LIMIT_GAP}
+
+
 async def _spec_sell(symbol: str, pos: dict, qty: float, price: float, reason: str,
                      approved: bool = False) -> bool:
     """Sell `qty` of a spec position. approved=True: after your approval,
@@ -2625,7 +2732,11 @@ async def _spec_sell(symbol: str, pos: dict, qty: float, price: float, reason: s
 
         # no guard: closing a spec position reduces risk and works while stopped
         result = await _dispatch(
-            lambda: executor.take_profit_sell(exchange, symbol, qty, avg, price, book="spec"),
+            lambda: executor.take_profit_sell(
+                exchange, symbol, qty, avg, price, book="spec",
+                needs_stop=pos.get("stop_pct") is not None,
+                remainder_stop=_spec_remainder_stop(symbol, pos, avg),
+                position_qty=pos["qty"]),
             book)
         await _check_execution_health(result, symbol)
         await _warn_if_unprotected(result, symbol)   # a failed/partial sell may lose the stop
