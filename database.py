@@ -156,6 +156,20 @@ def get_position(symbol: str) -> dict:
     return {"qty": qty, "cost": cost, "avg_entry": avg}
 
 
+def list_position_symbols() -> list[str]:
+    """Symbols with an open (qty > 0) tracked position, e.g. ["BTC/USDT"]."""
+    rows = _execute("SELECT k, v FROM bot_state WHERE k LIKE %s", ("position\\_%",),
+                    fetch="all")
+    out = []
+    for r in rows:
+        try:
+            if float(json.loads(r["v"]).get("qty", 0)) > 0:
+                out.append(r["k"][len("position_"):])
+        except (ValueError, TypeError):
+            continue
+    return out
+
+
 def update_position(symbol: str, action: str, filled_qty: float, filled_usd: float):
     """
     Maintain average-cost position state after a fill. A buy adds qty + cost;

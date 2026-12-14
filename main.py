@@ -702,6 +702,30 @@ async def run_cycle():
         return
     for symbol in config.SYMBOLS:
         await _run_asset_cycle(symbol, snap=btc_snap if symbol == config.SYMBOL else None)
+    await _manage_unlisted_positions()
+
+
+async def _manage_unlisted_positions() -> None:
+    """
+    Positions the bot holds in coins that are no longer in config.SYMBOLS
+    (dropped from the list, or later a spec trade) still need their exit:
+    run the take-profit check for each. No analysis and no new buys — the
+    resting stop-loss stays on the exchange as before.
+    """
+    try:
+        unlisted = [s for s in db.list_position_symbols() if s not in config.SYMBOLS]
+    except Exception as exc:
+        logger.warning("Could not list tracked positions: %s", exc)
+        return
+    for symbol in unlisted:
+        if not bot_active:
+            return
+        try:
+            price = float(exchange.fetch_ticker(symbol)["last"])
+            await _check_take_profit(exchange, {"symbol": symbol, "price": price})
+        except Exception as exc:
+            logger.warning("%s: take-profit check for unlisted position failed: %s",
+                           symbol, exc)
 
 
 async def _portfolio_phase() -> dict | None:
@@ -855,7 +879,7 @@ async def _run_asset_cycle(symbol: str, snap: dict | None = None) -> None:
     global _last_ml_prediction, _last_ml_price
 
     base = symbol.split("/")[0]
-    cfg = config.ASSET_CONFIG[symbol]
+    cfg = config.asset_limits(symbol)
 
     # A circuit breaker, stop-loss or /stop may have halted the bot during an
     # earlier asset — never trade after a halt.
@@ -878,6 +902,9 @@ async def _run_asset_cycle(symbol: str, snap: dict | None = None) -> None:
             "usdt": full_port["usdt"],
             # this asset's base amount ("btc" key kept for the shared pipeline)
             "btc": full_port["holdings"].get(base, {}).get("amount", 0),
+            # whole-portfolio value, so the executor's per-coin cap is a share
+            # of everything held, not of USDT + this coin
+            "total_usd": full_port["total_usd"],
         }
 
         if symbol == config.SYMBOL:

@@ -93,6 +93,31 @@ MAX_BTC_ALLOC_PCT  = 0.60   # Stop buying if BTC > 60% of portfolio
 MAX_TOTAL_CRYPTO_PCT = 0.80 # Max total crypto allocation (BTC+ETH) = 80%
 STOP_LOSS_PCT      = 0.09   # Pause bot if total portfolio drops 9%
 
+# Limits for a coin with no ASSET_CONFIG entry (a held coin dropped from
+# SYMBOLS, or a future allowlist alt) — deliberately small.
+DEFAULT_ASSET_LIMITS = {
+    "base_trade_usd": 5.0,
+    "min_trade_usd": 6.0,
+    "max_trade_usd": 8.0,
+    "max_alloc_pct": 0.15,
+}
+
+
+def asset_limits(symbol: str | None) -> dict:
+    """
+    Effective per-coin trade limits: the coin's ASSET_CONFIG entry over
+    DEFAULT_ASSET_LIMITS, kept inside the absolute MIN/MAX_TRADE_USD.
+    Sizing, the executor and the cycle all read limits through this, so a
+    coin's max_trade_usd / max_alloc_pct are ENFORCED — they used to clamp
+    only the advisory trade_usd while orders were sized from global limits.
+    """
+    symbol = symbol or SYMBOL
+    lim = {**DEFAULT_ASSET_LIMITS, **ASSET_CONFIG.get(symbol, {})}
+    lim["base"] = lim.get("base") or symbol.split("/")[0]
+    lim["min_trade_usd"] = max(MIN_TRADE_USD, lim["min_trade_usd"])
+    lim["max_trade_usd"] = max(lim["min_trade_usd"], min(MAX_TRADE_USD, lim["max_trade_usd"]))
+    return lim
+
 # Alpha-sleeve sizing: a validated ML gate (91.9% OOS win rate across 8
 # disjoint windows — see ROADMAP.md Phase 0 exit) earns a larger clip than
 # agent-led trades. Quarter-Kelly at the measured edge supports far more

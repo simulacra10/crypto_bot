@@ -42,7 +42,8 @@ class LockingExchange:
             self.open_orders.append(self._stop(stop_qty, 95_000.0, "old-stop"))
         self.fail_sell, self.fail_restore = fail_sell, fail_restore
         self.sold, self.created = [], []
-        self.markets = {BTC: {"limits": {"cost": {"min": 5.0}, "amount": {"min": 0.00001}}}}
+        self.markets = {s: {"limits": {"cost": {"min": 5.0}, "amount": {"min": 0.00001}}}
+                        for s in (BTC, "ETH/USDT")}
 
     @staticmethod
     def _stop(qty, trigger, oid):

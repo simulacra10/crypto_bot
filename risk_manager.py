@@ -254,7 +254,8 @@ def assess_trade(action: str, confidence: float, snapshot: dict,
     price = snapshot["price"]
     atr = snapshot.get("atr", price * 0.015)  # fallback 1.5% if missing
     atr_pct = snapshot.get("atr_pct", 1.5)
-    total_usd = portfolio["usdt"] + portfolio["btc"] * price
+    # Kelly sizes against the WHOLE portfolio when the caller provides it
+    total_usd = portfolio.get("total_usd") or (portfolio["usdt"] + portfolio["btc"] * price)
 
     if action == "hold":
         return TradeRisk(
@@ -304,8 +305,9 @@ def assess_trade(action: str, confidence: float, snapshot: dict,
 
     sized_usd *= rl_scale
 
-    # 7. Clamp to config limits
-    final_usd = max(config.MIN_TRADE_USD, min(config.MAX_TRADE_USD, sized_usd))
+    # 7. Clamp to this coin's limits (config.asset_limits)
+    limits = config.asset_limits(snapshot.get("symbol"))
+    final_usd = max(limits["min_trade_usd"], min(limits["max_trade_usd"], sized_usd))
 
     # 7b. No edge → no buy. Kelly ≤ 0 used to fall back to BASE_TRADE_USD and
     # then the MIN_TRADE_USD floor, so even a losing record kept placing

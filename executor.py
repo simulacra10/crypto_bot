@@ -13,6 +13,7 @@ Code is the last line of defence — never blindly trust Claude's output.
 import logging
 import ccxt
 import config
+import ml_signal
 import risk_manager
 
 logger = logging.getLogger(__name__)
@@ -230,7 +231,8 @@ def take_profit_sell(exchange: ccxt.binance, symbol: str, qty: float,
 
 
 def _sized_amount(action: str, decision: dict, recommended_usd: float,
-                  size_scale: float = 1.0) -> tuple[float, bool]:
+                  size_scale: float = 1.0, limits: dict | None = None,
+                  gate_allowed: bool = True) -> tuple[float, bool]:
     """
     Final executed size from the risk-managed recommendation.
 
@@ -239,14 +241,19 @@ def _sized_amount(action: str, decision: dict, recommended_usd: float,
       ignores — so drawdown halving never affected real orders.
     - Validated ML gate buys earn GATE_TRADE_MULT up to MAX_GATE_TRADE_USD
       (alpha-sleeve tier; evidence basis in ROADMAP.md Phase 0 exit).
+    - limits: this coin's config.asset_limits() — floor at its min_trade_usd.
+    - gate_allowed: only the asset the ML model was trained on may earn the
+      gate multiplier (defence in depth; the analyzer already gives other
+      assets no gate flags).
     Returns (amount_usd, gate_trade).
     """
+    limits = limits or config.asset_limits(None)
     amount = recommended_usd * size_scale
     gate = False
-    if action == "buy" and decision.get("ml_buy_signal"):
+    if action == "buy" and decision.get("ml_buy_signal") and gate_allowed:
         amount = min(amount * config.GATE_TRADE_MULT, config.MAX_GATE_TRADE_USD)
         gate = True
-    return max(config.MIN_TRADE_USD, round(amount, 2)), gate
+    return max(limits["min_trade_usd"], round(amount, 2)), gate
 
 
 def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
@@ -271,7 +278,10 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
     risk = risk_manager.assess_trade(action, confidence, snapshot, portfolio)
 
     # Risk-managed size, then circuit-breaker scale + alpha-sleeve gate tier
-    amount, gate_trade = _sized_amount(action, decision, risk.recommended_usd, size_scale)
+    limits = config.asset_limits(symbol)
+    amount, gate_trade = _sized_amount(action, decision, risk.recommended_usd, size_scale,
+                                       limits=limits,
+                                       gate_allowed=ml_signal.has_model_for(symbol))
     if gate_trade:
         logger.info(
             "Alpha-sleeve: validated ML gate — size $%.2f (base $%.2f x%.1f, cap $%.0f)",
@@ -329,11 +339,15 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
             logger.warning(result["error"])
             return result
 
+        # Per-coin allocation cap against the WHOLE portfolio when the caller
+        # passes it (total_usd); usdt + this coin alone overstates the share
+        # (other holdings are missing from the denominator).
         btc_val = portfolio["btc"] * price
-        total = portfolio["usdt"] + btc_val
+        total = portfolio.get("total_usd") or (portfolio["usdt"] + btc_val)
+        cap = limits["max_alloc_pct"]
         new_alloc = (btc_val + amount) / total if total > 0 else 1.0
-        if new_alloc > config.MAX_BTC_ALLOC_PCT:
-            result["error"] = f"Would exceed {config.MAX_BTC_ALLOC_PCT:.0%} BTC cap ({new_alloc:.1%})"
+        if new_alloc > cap:
+            result["error"] = f"Would exceed {cap:.0%} {base} cap ({new_alloc:.1%})"
             logger.warning(result["error"])
             return result
 

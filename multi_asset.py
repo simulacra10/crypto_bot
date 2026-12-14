@@ -185,44 +185,85 @@ def get_asset_portfolio(exchange: ccxt.binance, symbol: str) -> dict:
     }
 
 
+def _held_assets(bal: dict) -> list[str]:
+    """Every asset with a non-zero total balance, except the USDT quote."""
+    totals = bal.get("total")
+    if not isinstance(totals, dict):   # not a ccxt-shaped balance: scan entries
+        totals = {k: (v or {}).get("total") or ((v or {}).get("free", 0) + (v or {}).get("used", 0))
+                  for k, v in bal.items()
+                  if isinstance(v, dict) and k not in ("info", "free", "used", "total")}
+    return [a for a, amt in totals.items() if a != "USDT" and float(amt or 0) > 0]
+
+
+def _prices(exchange: ccxt.binance, symbols: list[str]) -> dict[str, float]:
+    """Last prices for `symbols`: one batched call, per-symbol fallback."""
+    markets = getattr(exchange, "markets", None)
+    if isinstance(markets, dict) and markets:
+        # Skip coins with no /USDT pair (e.g. testnet faucet assets): an
+        # unknown symbol would fail the batched call every cycle.
+        unlisted = [s for s in symbols if s not in markets]
+        if unlisted:
+            logger.debug("No USDT market for %s — valued at $0", ", ".join(unlisted))
+        symbols = [s for s in symbols if s in markets]
+    if not symbols:
+        return {}
+    try:
+        tickers = exchange.fetch_tickers(symbols)
+        return {s: float(t.get("last") or 0) for s, t in tickers.items()}
+    except Exception as exc:
+        logger.debug("Batched tickers failed (%s) — fetching one by one", exc)
+    out = {}
+    for sym in symbols:
+        try:
+            out[sym] = float(exchange.fetch_ticker(sym).get("last") or 0)
+        except Exception as exc:
+            logger.warning("No price for %s — valued at $0: %s", sym, exc)
+    return out
+
+
 def get_full_portfolio(exchange: ccxt.binance) -> dict:
     """
-    Complete portfolio state across all configured assets.
+    Complete portfolio state across EVERY asset held, not just config.SYMBOLS.
 
     - usdt:        SPENDABLE USDT (free) — what a buy can use
     - usdt_total:  all USDT held, incl. any locked in open orders
     - holdings[b]: amount = TOTAL held (incl. coins locked by our stop-loss),
-                   free = unlocked part, usd_value = amount * price
+                   free = unlocked part, usd_value = amount * price;
+                   every configured coin appears (0 if not held), plus any
+                   other coin with a balance
     - total_usd:   usdt_total + every holding's usd_value — the portfolio
                    VALUE the circuit breakers, baseline and caps must use
+
+    A coin dropped from SYMBOLS while still held used to vanish from the
+    total, blinding the circuit breakers to it. Coins with no /USDT price
+    are listed with priced=False and valued at $0 (logged).
     """
     bal = exchange.fetch_balance()
     usdt_total, usdt = market_data.held(bal, "USDT")
 
+    bases = [s.split("/")[0] for s in config.SYMBOLS]
+    bases += [a for a in _held_assets(bal) if a not in bases]
+    amounts = {b: market_data.held(bal, b) for b in bases}
+    prices = _prices(exchange, [f"{b}/USDT" for b in bases if amounts[b][0] > 0])
+
     holdings = {}
     total_crypto_usd = 0.0
-
-    for symbol in config.SYMBOLS:
-        base = symbol.split("/")[0]
-        amount, free = market_data.held(bal, base)
-        if amount > 0:
-            try:
-                ticker = exchange.fetch_ticker(symbol)
-                price = ticker.get("last", 0)
-                usd_val = amount * price
-            except Exception:
-                price = 0
-                usd_val = 0
-
-            holdings[base] = {
-                "amount": round(amount, 8),
-                "free": round(free, 8),
-                "price": round(price, 2),
-                "usd_value": round(usd_val, 2),
-            }
-            total_crypto_usd += usd_val
-        else:
-            holdings[base] = {"amount": 0, "free": 0, "price": 0, "usd_value": 0}
+    for base in bases:
+        amount, free = amounts[base]
+        if amount <= 0:
+            holdings[base] = {"amount": 0, "free": 0, "price": 0, "usd_value": 0,
+                              "priced": True}
+            continue
+        price = prices.get(f"{base}/USDT", 0.0)
+        usd_val = amount * price
+        holdings[base] = {
+            "amount": round(amount, 8),
+            "free": round(free, 8),
+            "price": round(price, 8),   # sub-cent coins must not round to $0
+            "usd_value": round(usd_val, 2),
+            "priced": price > 0,
+        }
+        total_crypto_usd += usd_val
 
     total = usdt_total + total_crypto_usd
     return {
