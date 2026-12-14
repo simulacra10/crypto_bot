@@ -49,6 +49,7 @@ from telegram.ext import (
 
 import config
 import risk_settings
+import spec_sleeve
 import market_data as md
 import claude_analyzer
 import executor
@@ -730,6 +731,25 @@ async def handle_callback(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
 
 # ── Core cycle ─────────────────────────────────────────────────────────────
 
+def _spec_state() -> dict:
+    """The spec sleeve ledger; empty (with a warning) if it can't be read."""
+    try:
+        return spec_sleeve.load()
+    except Exception as exc:
+        logger.warning("Could not read the spec sleeve — treating it as empty: %s", exc)
+        return {"positions": {}, "realised_pnl": 0.0}
+
+
+def _core_portfolio() -> dict:
+    """
+    The portfolio the CORE strategy and its circuit breakers see: every coin
+    held, minus the spec sleeve's holdings and P&L (spec_sleeve.core_view).
+    full["spec"] carries the sleeve's numbers; full["gross_total_usd"] the
+    whole account.
+    """
+    return spec_sleeve.core_view(multi_asset.get_full_portfolio(exchange), _spec_state())
+
+
 async def run_cycle():
     """
     One full interval: portfolio-wide checks once, then one asset cycle per
@@ -750,6 +770,7 @@ async def run_cycle():
     for symbol in config.SYMBOLS:
         await _run_asset_cycle(symbol, snap=btc_snap if symbol == config.SYMBOL else None)
     await _manage_unlisted_positions()
+    await _manage_spec_positions()
 
 
 async def _manage_unlisted_positions() -> None:
@@ -787,7 +808,7 @@ async def _portfolio_phase() -> dict | None:
     db.log_event("cycle_start", "Analysis cycle started")
     try:
         snap = md.get_market_snapshot(exchange)
-        full_port = multi_asset.get_full_portfolio(exchange)
+        full_port = _core_portfolio()
         base = config.SYMBOL.split("/")[0]
         port = {"usdt": full_port["usdt"],
                 "btc": full_port["holdings"].get(base, {}).get("amount", 0)}
@@ -943,8 +964,9 @@ async def _run_asset_cycle(symbol: str, snap: dict | None = None) -> None:
         # never sells). Realise the position if it's up to target.
         await _check_take_profit(exchange, snap)
 
-        # Read the portfolio AFTER a possible take-profit
-        full_port = multi_asset.get_full_portfolio(exchange)
+        # Read the portfolio AFTER a possible take-profit (core view: the
+        # spec sleeve's coins and P&L don't count against core caps)
+        full_port = _core_portfolio()
         port = {
             "usdt": full_port["usdt"],
             # this asset's base amount ("btc" key kept for the shared pipeline)
@@ -1129,7 +1151,7 @@ async def _send_daily_briefing():
     try:
         snap = md.get_market_snapshot(exchange)
         price = snap["price"]
-        total = multi_asset.get_full_portfolio(exchange)["total_usd"]
+        total = _core_portfolio()["gross_total_usd"]
         fg = snap.get("fear_greed", "?")
         fg_lbl = snap.get("fear_greed_lbl", "")
         rsi = snap.get("rsi", "?")
@@ -1367,8 +1389,8 @@ async def _start_trading() -> str:
     global bot_active, analysis_loop, baseline_usd, _ws_tasks
     global _session_peak_usd, _daily_start_usd, _daily_date, _sizing_scale
 
-    # Same valuation as the cycle's circuit-breaker total (whole portfolio)
-    baseline_usd = multi_asset.get_full_portfolio(exchange)["total_usd"]
+    # Same valuation as the cycle's circuit-breaker total (core portfolio)
+    baseline_usd = _core_portfolio()["total_usd"]
 
     # Initialise circuit-breaker baselines for this session
     _session_peak_usd = baseline_usd
@@ -1498,7 +1520,7 @@ async def cmd_status(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         return
     try:
         snap    = md.get_market_snapshot(exchange)
-        full    = multi_asset.get_full_portfolio(exchange)
+        full    = _core_portfolio()
         btc_h   = full["holdings"].get("BTC", {})
         port    = {"usdt": full["usdt"], "btc": btc_h.get("amount", 0)}
         btc_val = btc_h.get("usd_value", 0)
@@ -1527,7 +1549,11 @@ async def cmd_status(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
             )
             + f"Total: ${total:.2f}  |  BTC alloc {alloc:.0f}%  |  "
             f"crypto {full['crypto_alloc_pct']:.0f}%\n"
-            f"{' | '.join(ws_lines)}",
+            + (f"Spec sleeve: ${full['spec']['value']:.2f} in {full['spec']['positions']} "
+               f"position(s), P&L {full['spec']['pnl']:+.2f}  |  account "
+               f"${full['gross_total_usd']:.2f}\n" if full["spec"]["positions"]
+               or full["spec"]["realised_pnl"] else "")
+            + f"{' | '.join(ws_lines)}",
             parse_mode="Markdown",
         )
     except Exception as e:
@@ -1829,6 +1855,244 @@ async def cmd_thesis(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"Thesis error: {e}")
 
 
+# ── Speculative sleeve (/spec) ──────────────────────────────────────────────
+
+_bg_tasks: set[asyncio.Task] = set()   # keep refs: a bare create_task can be GC'd
+
+
+def _background(coro) -> None:
+    """
+    Run a flow that waits for a button press OUTSIDE the update handler:
+    Telegram updates are processed one at a time, so a handler awaiting its
+    own ✅ would deadlock — the press could never be handled.
+    """
+    task = asyncio.create_task(coro)
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+
+
+async def _say(text: str) -> None:
+    """Plain-text Telegram message (no Markdown — prices are full of . and $)."""
+    if tg_app and config.TELEGRAM_CHAT_ID:
+        try:
+            await tg_app.bot.send_message(chat_id=config.TELEGRAM_CHAT_ID, text=text)
+        except Exception as exc:
+            logger.error("Telegram send failed: %s", exc)
+
+
+async def _ask_approval(text: str, usd: float | None, timeout: int = 300) -> bool:
+    """✅/❌ approval for a plain-text prompt (spec trades). True = approved."""
+    conf_id = str(uuid_mod.uuid4())
+    event = asyncio.Event()
+    verdict = {"approved": False, "scale": 0.0}
+    _pending[conf_id] = (event, verdict)
+    keyboard = _approval_keyboard(conf_id, {"planned_usd": usd} if usd else None, None)
+    sent = await tg_app.bot.send_message(chat_id=config.TELEGRAM_CHAT_ID, text=text,
+                                         reply_markup=keyboard)
+    try:
+        await asyncio.wait_for(event.wait(), timeout=timeout)
+        ok = verdict["approved"]
+        suffix = "\n\n✅ Executing…" if ok else "\n\n❌ Cancelled"
+    except asyncio.TimeoutError:
+        ok, suffix = False, "\n\n⏰ Expired — nothing done"
+    finally:
+        _pending.pop(conf_id, None)
+    try:
+        await tg_app.bot.edit_message_text(chat_id=config.TELEGRAM_CHAT_ID,
+                                           message_id=sent.message_id, text=text + suffix)
+    except Exception:
+        pass
+    return ok
+
+
+async def _spec_open_flow(base: str, usd: float, stop_pct, tp_pct) -> None:
+    def check():
+        core = _core_portfolio()
+        return spec_sleeve.check_open(exchange, base, usd, stop_pct, tp_pct,
+                                      core["total_usd"], core["usdt"])
+    try:
+        plan = await asyncio.to_thread(check)
+    except ValueError as exc:
+        await _say(f"⚠️ {exc}")
+        return
+    except Exception as exc:
+        logger.exception("Spec check failed")
+        await _say(f"⚠️ Spec check failed: {exc}")
+        return
+
+    if not await _ask_approval(spec_sleeve.describe_plan(plan), plan.usd):
+        return
+    try:   # re-check: price, room and balances may have moved while you decided
+        plan = await asyncio.to_thread(check)
+    except ValueError as exc:
+        await _say(f"⚠️ Not bought — {exc}")
+        return
+
+    result = await asyncio.to_thread(executor.spec_buy, exchange, plan.symbol, plan.usd,
+                                     plan.price, plan.stop_pct, plan.stop_type)
+    await _check_execution_health(result, plan.symbol)
+    if not result["success"]:
+        db.log_event("spec_trade", f"{plan.symbol} buy failed: {result.get('error')}", "warning",
+                     {"symbol": plan.symbol, "usd": plan.usd})
+        await _say(f"⚠️ Spec buy of {plan.symbol} failed: {result.get('error')}")
+        return
+    spec_sleeve.record_open(plan.symbol, result["btc_amount"], result["amount_usd"],
+                            plan.stop_pct, plan.tp_pct)
+    db.log_event("spec_trade", f"{plan.symbol} BUY ${result['amount_usd']:.2f}",
+                 data={"symbol": plan.symbol, "action": "buy", "usd": result["amount_usd"],
+                       "qty": result["btc_amount"], "price": result.get("fill_price"),
+                       "stop_pct": plan.stop_pct, "tp_pct": plan.tp_pct})
+    msg = (f"🎲 Bought {result['btc_amount']:.8g} {base} for ${result['amount_usd']:.2f} "
+           f"@ ${result.get('fill_price', plan.price):,.8g}")
+    if plan.stop_pct is not None:
+        msg += (f"\nStop −{plan.stop_pct:.0%} placed ({plan.stop_type})" if result["stop_protected"]
+                else "\n⚠️ The stop was REJECTED by the exchange — the position has no stop. "
+                     "Check open orders, or /spec close " + base)
+    await _say(msg)
+
+
+async def _spec_close_flow(coin: str) -> None:
+    base = coin.upper().split("/")[0]
+    symbol = f"{base}/USDT"
+    pos = _spec_state()["positions"].get(symbol)
+    if not pos:
+        await _say(f"⚠️ No open spec position in {base}.")
+        return
+    try:
+        price = float((await asyncio.to_thread(exchange.fetch_ticker, symbol))["last"])
+        held, _ = md.held(await asyncio.to_thread(exchange.fetch_balance), base)
+    except Exception as exc:
+        await _say(f"⚠️ Couldn't price {symbol}: {exc}")
+        return
+    qty = min(pos["qty"], held)
+    value = qty * price
+    pnl = value - pos["cost"]
+    text = (f"🎲 SELL SPEC POSITION — CONFIRM\n\nSell {qty:.8g} {base} (~${value:.2f}) "
+            f"@ ~${price:,.8g}\nCost ${pos['cost']:.2f} → P&L {'+' if pnl >= 0 else '−'}"
+            f"${abs(pnl):.2f}\n\n⏰ Expires in 5 minutes")
+    if not await _ask_approval(text, value):
+        return
+    await _spec_sell(symbol, pos, qty, price, reason="closed by you")
+
+
+async def _spec_sell(symbol: str, pos: dict, qty: float, price: float, reason: str) -> bool:
+    avg = pos["cost"] / pos["qty"] if pos["qty"] else price
+    result = await asyncio.to_thread(executor.take_profit_sell, exchange, symbol, qty, avg, price)
+    await _check_execution_health(result, symbol)
+    await _warn_if_unprotected(result, symbol)   # a failed sell may have lost the stop
+    if not result["success"]:
+        await _say(f"⚠️ Spec sell of {symbol} failed: {result.get('error')}")
+        return False
+    pnl = spec_sleeve.record_close(symbol, result["amount_usd"])
+    db.log_event("spec_trade", f"{symbol} SELL ${result['amount_usd']:.2f} ({reason})",
+                 data={"symbol": symbol, "action": "sell", "usd": result["amount_usd"],
+                       "qty": result["btc_amount"], "pnl": round(pnl, 2), "reason": reason})
+    await _say(f"🎲 Sold {symbol} for ${result['amount_usd']:.2f} — {reason}, "
+               f"P&L {'+' if pnl >= 0 else '−'}${abs(pnl):.2f}")
+    return True
+
+
+def _spec_exit_proceeds(symbol: str, pos: dict, price: float) -> float:
+    """
+    What a position closed OUTSIDE the bot (its stop fired, or you sold on
+    Binance) brought in: the account's sell fills since it opened, else the
+    stop price (or the current price) as an estimate.
+    """
+    try:
+        trades = exchange.fetch_my_trades(symbol, since=int(pos.get("opened_at", 0)) * 1000)
+        sells = [t for t in trades if t.get("side") == "sell"]
+        if sells:
+            return float(sum(t.get("cost") or 0 for t in sells))
+    except Exception as exc:
+        logger.debug("fetch_my_trades %s failed: %s", symbol, exc)
+    if pos.get("stop_pct") and pos["qty"]:
+        exit_px = pos["cost"] / pos["qty"] * (1 - pos["stop_pct"])   # ≈ where the stop sat
+    else:
+        exit_px = price
+    return pos["qty"] * exit_px
+
+
+async def _manage_spec_positions() -> None:
+    """
+    Each cycle: notice spec positions the exchange already closed (stop
+    fired, or sold by hand) and book them; sell at the take-profit you set.
+    """
+    state = _spec_state()
+    if not state["positions"]:
+        return
+    try:
+        bal = await asyncio.to_thread(exchange.fetch_balance)
+    except Exception as exc:
+        logger.warning("Spec management: balance unavailable: %s", exc)
+        return
+    for symbol, pos in list(state["positions"].items()):
+        base = symbol.split("/")[0]
+        try:
+            price = float((await asyncio.to_thread(exchange.fetch_ticker, symbol))["last"])
+        except Exception as exc:
+            logger.warning("Spec management: no price for %s: %s", symbol, exc)
+            continue
+        held, _ = md.held(bal, base)
+        if held < pos["qty"] * 0.5:
+            proceeds = await asyncio.to_thread(_spec_exit_proceeds, symbol, pos, price)
+            pnl = spec_sleeve.record_close(symbol, proceeds)
+            db.log_event("spec_trade", f"{symbol} closed on the exchange (stop or manual)",
+                         data={"symbol": symbol, "action": "sell", "usd": round(proceeds, 2),
+                               "pnl": round(pnl, 2), "reason": "closed on exchange"})
+            await _say(f"🎲 {symbol} spec position is closed on the exchange (stop fired or "
+                       f"sold by hand) — booked ≈${proceeds:.2f}, P&L "
+                       f"{'+' if pnl >= 0 else '−'}${abs(pnl):.2f}")
+            continue
+        avg = pos["cost"] / pos["qty"] if pos["qty"] else 0
+        if pos.get("tp_pct") and avg > 0 and price >= avg * (1 + pos["tp_pct"]):
+            await _spec_sell(symbol, pos, min(pos["qty"], held), price,
+                             reason=f"take-profit +{pos['tp_pct']:.0%} you set")
+
+
+def _spec_status_text() -> str:
+    state = _spec_state()
+    core = _core_portfolio()
+    prices = {}
+    for symbol in state["positions"]:
+        try:
+            prices[symbol] = float(exchange.fetch_ticker(symbol)["last"])
+        except Exception:
+            pass
+    return spec_sleeve.describe(state, risk_settings.spec_budget(core["total_usd"]), prices)
+
+
+async def cmd_spec(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """
+    /spec                              — sleeve budget, room, positions
+    /spec PEPE 8 [stop 30|nostop] [tp 50] — open (asks ✅ first)
+    /spec close PEPE                   — sell a spec position (asks ✅ first)
+    /spec reset                        — forget realised losses
+    """
+    if not _auth(update):
+        return
+    args = list(ctx.args or [])
+    try:
+        if not args:
+            text = await asyncio.to_thread(_spec_status_text)
+        elif args[0].lower() == "reset":
+            old = spec_sleeve.reset_losses()
+            db.log_event("spec_trade", f"realised P&L reset (was {old:+.2f})")
+            text = f"↩️ Spec realised P&L reset (was {'+' if old >= 0 else '−'}${abs(old):.2f})."
+        elif args[0].lower() == "close":
+            if len(args) != 2:
+                raise ValueError("usage: /spec close COIN")
+            _background(_spec_close_flow(args[1]))
+            return
+        else:
+            base, usd, stop, tp = spec_sleeve.parse_open(args)
+            await update.message.reply_text(f"🔍 Checking {base}…")
+            _background(_spec_open_flow(base, usd, stop, tp))
+            return
+    except ValueError as exc:
+        text = f"⚠️ {exc}"
+    await update.message.reply_text(text)
+
+
 async def cmd_risk(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """
     /risk                       — show every setting, its range and default
@@ -1868,6 +2132,7 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         "/stop     — pause the bot\n"
         "/status   — portfolio & market snapshot\n"
         "/risk     — view or change your risk limits\n"
+        "/spec     — speculative sleeve: your own risky trades, own budget\n"
         "/analyze  — run an immediate analysis\n"
         "/history  — last 5 trades with outcomes\n"
         "/lessons  — lessons Claude has self-learned\n"
@@ -1935,6 +2200,7 @@ def main():
     tg_app.add_handler(CommandHandler("report",    cmd_report))
     tg_app.add_handler(CommandHandler("thesis",    cmd_thesis))
     tg_app.add_handler(CommandHandler("risk",      cmd_risk))
+    tg_app.add_handler(CommandHandler("spec",      cmd_spec))
     tg_app.add_handler(CommandHandler("help",      cmd_help))
     tg_app.add_handler(CallbackQueryHandler(handle_callback))
 

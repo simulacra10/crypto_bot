@@ -101,6 +101,68 @@ def coin_value(base: str, name: str, configured: float) -> float:
     return _clamp(s, configured if v is None else v)
 
 
+# ── Spec sleeve budget: "$20" (fixed) or "10%" (of the core portfolio) ─────
+
+SPEC_KEYS = ("spec_budget_usd", "spec_budget_pct")
+
+
+def spec_budget(core_value: float) -> float:
+    """
+    Effective spec budget in dollars. A percent budget is measured against
+    the core portfolio (so it shrinks after core losses and grows after
+    gains); a dollar budget is fixed. Either way it never exceeds
+    RISK_CEILINGS["spec_budget_pct"] of the core portfolio. 0 = sleeve off.
+    """
+    with _lock:
+        usd = _overrides.get("spec_budget_usd")
+        pct = _overrides.get("spec_budget_pct")
+    ceiling = config.RISK_CEILINGS["spec_budget_pct"] * max(core_value, 0.0)
+    if pct is not None:
+        budget = pct * max(core_value, 0.0)
+    else:
+        budget = usd or 0.0
+    return max(0.0, min(budget, ceiling))
+
+
+def spec_budget_label() -> str:
+    with _lock:
+        usd = _overrides.get("spec_budget_usd")
+        pct = _overrides.get("spec_budget_pct")
+    if pct is not None:
+        return f"{pct * 100:g}% of portfolio"
+    return f"${usd:,.2f}" if usd else "off"
+
+
+def _set_spec_budget(raw: str) -> tuple[str, str, str]:
+    text = raw.strip().replace(",", "")
+    old = spec_budget_label()
+    try:
+        if text.endswith("%"):
+            v = float(text[:-1]) / 100.0
+            cap = config.RISK_CEILINGS["spec_budget_pct"]
+            if not 0 <= v <= cap + 1e-9:
+                raise ValueError(f"spec_budget must be between 0% and {cap * 100:g}% "
+                                 f"(ceiling set in config.RISK_CEILINGS)")
+            new = {"spec_budget_pct": v}
+        elif text.startswith("$") or text.endswith("$"):
+            v = float(text.strip("$"))
+            if v < 0:
+                raise ValueError("spec_budget can't be negative")
+            new = {"spec_budget_usd": v}
+        else:
+            raise ValueError("say $20 (fixed dollars) or 10% (of the portfolio)")
+    except ValueError as exc:
+        if "could not convert" in str(exc):
+            raise ValueError(f"'{raw}' isn't a number")
+        raise
+    with _lock:
+        for k in SPEC_KEYS:
+            _overrides.pop(k, None)
+        _overrides.update(new)
+    _save()
+    return "spec_budget", old, spec_budget_label()
+
+
 # ── Persistence ────────────────────────────────────────────────────────────
 
 def load() -> None:
@@ -127,6 +189,8 @@ def _save() -> None:
 
 
 def _known(key: str) -> bool:
+    if key in SPEC_KEYS:
+        return True
     if "." in key:
         return key.split(".", 1)[1] in COIN
     return key in GLOBAL
@@ -180,6 +244,8 @@ def set_value(args: list[str], raw: str) -> tuple[str, str, str]:
     silently clamped) so you always know what took effect.
     Returns (label, old, new) formatted for display.
     """
+    if args == ["spec_budget"]:
+        return _set_spec_budget(raw)
     key, s, label = _resolve(args)
     v = _parse(s, raw)
     lo, hi = s.lo(), s.hi()
@@ -199,6 +265,10 @@ def reset(args: list[str] | None = None) -> str:
         if not args:
             _overrides.clear()
             label = "all settings"
+        elif args == ["spec_budget"]:
+            for k in SPEC_KEYS:
+                _overrides.pop(k, None)
+            label = "spec_budget"
         else:
             key, _, label = _resolve(args)
             _overrides.pop(key, None)
@@ -223,6 +293,10 @@ def describe(coins: list[str]) -> str:
         for s in COIN.values():
             configured = _clamp(s, _coin_configured(base, s.name))
             out.append(line(f"{base} {s.name}", s, current(f"{base}.{s.name}"), configured))
+    cap = config.RISK_CEILINGS["spec_budget_pct"]
+    out += ["", f"{'spec_budget':<18} {spec_budget_label():>9}   "
+                f"$ or %, at most {cap * 100:g}% of the portfolio  · speculative sleeve (/spec)"]
     out += ["", "Change:  /risk max_trade 12   ·   /risk ETH max_alloc 20",
+            "         /risk spec_budget $20   ·   /risk spec_budget 10%",
             "Reset:   /risk reset max_trade   ·   /risk reset"]
     return "\n".join(out)

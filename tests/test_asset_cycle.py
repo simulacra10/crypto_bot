@@ -128,6 +128,8 @@ class CycleHarness(unittest.TestCase):
             mock.patch.object(main.executor, "execute", side_effect=fake_execute),
             mock.patch.object(config, "SYMBOLS", [BTC, ETH]),
             mock.patch.object(config, "TESTNET", True),
+            mock.patch.object(main.spec_sleeve, "load",
+                              side_effect=lambda: {"positions": {}, "realised_pnl": 0.0}),
         ]
         for p in self.patches:
             p.start()

@@ -157,6 +157,21 @@ RISK_CEILINGS = {
     "max_gate_trade_usd": 45.0,   # ML-gate trade
     "max_crypto_pct":     0.90,   # total crypto allocation
     "coin_max_alloc_pct": 0.60,   # any one coin's share of the portfolio
+    "spec_budget_pct":    0.25,   # spec sleeve, as a share of the core portfolio
+}
+
+# ── Speculative sleeve (/spec, spec_sleeve.py) ────────────────────────────
+# A ring-fenced budget for trades YOU choose (risky / unlisted coins). Off
+# until you set one: /risk spec_budget $20   or   /risk spec_budget 10%
+SPEC_DEFAULT_STOP_PCT     = 0.25        # exit when /spec names none ("nostop" to skip)
+SPEC_STOP_LIMIT_GAP       = 0.03        # STOP_LOSS_LIMIT fallback: limit 3% under trigger
+SPEC_MIN_QUOTE_VOLUME_USD = 1_000_000   # thinner 24h volume → warning in the prompt
+# Never spec-tradeable: stablecoins / fiat / wrapped tokens (no upside, or a
+# duplicate of a core coin). Leveraged tokens (…UP/DOWN/BULL/BEAR) are
+# refused by pattern in spec_sleeve.py.
+SPEC_EXCLUDED_BASES = {
+    "USDT", "USDC", "FDUSD", "TUSD", "DAI", "USDP", "BUSD", "USDE", "PYUSD",
+    "EUR", "GBP", "TRY", "BRL", "AUD", "WBTC", "WBETH", "BETH", "BNSOL",
 }
 
 # Bot behaviour

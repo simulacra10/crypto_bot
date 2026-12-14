@@ -69,7 +69,8 @@ def _restore_orders(exchange: ccxt.binance, symbol: str, orders: list[dict]) -> 
 
 
 def _place_exit_orders(exchange: ccxt.binance, symbol: str,
-                       qty: float, stop_loss: float) -> dict:
+                       qty: float, stop_loss: float,
+                       stop_type: str = "STOP_LOSS_LIMIT", limit_gap: float = 0.001) -> dict:
     """
     Place ONE protective stop-loss covering the whole position.
 
@@ -102,20 +103,30 @@ def _place_exit_orders(exchange: ccxt.binance, symbol: str,
     # analysis loop trims on sell signals), so the exchange-side order just
     # needs to be the safety net. (An OCO would sell the whole position on
     # either leg, which contradicts the 10%-trim exit logic.)
+    # stop_type "STOP_LOSS" = market order once triggered (always fills; used
+    # for spec trades where the pair allows it). "STOP_LOSS_LIMIT" rests a
+    # limit `limit_gap` under the trigger and can be gapped through.
     try:
-        sl_limit = _price_to_precision(exchange, symbol, stop_loss * 0.999)
+        trigger = _price_to_precision(exchange, symbol, stop_loss)
+        if stop_type == "STOP_LOSS":
+            sl_limit = None
+            params = {"stopPrice": trigger}
+        else:
+            sl_limit = _price_to_precision(exchange, symbol, stop_loss * (1 - limit_gap))
+            params = {"stopPrice": trigger, "timeInForce": "GTC"}
         result["stop_loss_order"] = exchange.create_order(
             symbol=symbol,
-            type="STOP_LOSS_LIMIT",
+            type=stop_type,
             side=exit_side,
             amount=qty,
             price=sl_limit,
-            params={"stopPrice": _price_to_precision(exchange, symbol, stop_loss), "timeInForce": "GTC"},
+            params=params,
         )
         result["stop_protected"] = True
         logger.info(
-            "Stop-loss placed: %s %.6f %s trigger=$%.0f limit=$%.0f",
-            exit_side.upper(), qty, base, stop_loss, sl_limit,
+            "Stop-loss placed: %s %.6f %s %s trigger=$%.8g limit=%s",
+            exit_side.upper(), qty, base, stop_type, stop_loss,
+            f"${sl_limit:.8g}" if sl_limit is not None else "market",
         )
     except Exception as exc:
         logger.warning("Stop-loss order FAILED — position unprotected: %s", exc)
@@ -155,7 +166,7 @@ def _price_to_precision(exchange: ccxt.binance, symbol: str, price: float) -> fl
     try:
         return float(exchange.price_to_precision(symbol, price))
     except Exception:
-        return round(price, 2)
+        return float(f"{price:.8g}")   # keep sub-cent prices
 
 
 def _min_notional(exchange: ccxt.binance, symbol: str) -> float:
@@ -174,6 +185,53 @@ def _min_notional(exchange: ccxt.binance, symbol: str) -> float:
     except Exception:
         pass
     return config.EXCHANGE_MIN_NOTIONAL_FALLBACK
+
+
+def spec_buy(exchange: ccxt.binance, symbol: str, usd: float, price: float,
+             stop_pct: float | None, stop_type: str | None) -> dict:
+    """
+    Speculative-sleeve buy: market-buy ~`usd` of `symbol`, then (optionally)
+    a stop `stop_pct` under the actual fill price. Sizing and every policy
+    check already happened in spec_sleeve.check_open and your approval —
+    this only enforces exchange limits.
+    """
+    base = symbol.split("/")[0]
+    result = {"action": "buy", "amount_usd": 0.0, "btc_amount": 0.0, "order": None,
+              "success": False, "error": None, "submitted": False, "spec": True,
+              "stop_protected": False}
+    qty = _amount_to_precision(exchange, symbol, usd / price)
+    min_qty = (exchange.markets.get(symbol, {})
+               .get("limits", {}).get("amount", {}).get("min") or 0)
+    if qty <= 0 or qty < min_qty:
+        result["error"] = f"qty {qty} below {symbol} minimum {min_qty}"
+        return result
+    if qty * price < _min_notional(exchange, symbol):
+        result["error"] = f"${qty * price:.2f} below {symbol} minimum notional"
+        return result
+
+    try:
+        result["submitted"] = True
+        order = exchange.create_market_buy_order(symbol, qty)
+        filled = float(order.get("filled") or qty)
+        cost = float(order.get("cost") or filled * price)
+        fill_price = cost / filled if filled else price
+        result.update(success=True, amount_usd=cost, btc_amount=filled, order=order,
+                      fill_price=fill_price)
+        logger.info("SPEC BUY %.8g %s for $%.2f @ $%.8g", filled, base, cost, fill_price)
+    except Exception as e:
+        result["error"] = str(e)
+        logger.error("Spec buy %s failed: %s", symbol, e)
+        return result
+
+    if stop_pct is not None and stop_type:
+        stop_qty = _amount_to_precision(exchange, symbol, filled)
+        exits = _place_exit_orders(exchange, symbol, stop_qty, fill_price * (1 - stop_pct),
+                                   stop_type=stop_type, limit_gap=config.SPEC_STOP_LIMIT_GAP)
+        result["stop_order"] = exits.get("stop_loss_order")
+        result["stop_protected"] = exits.get("stop_protected", False)
+    else:
+        result["stop_protected"] = True   # no stop was asked for — nothing missing
+    return result
 
 
 def take_profit_sell(exchange: ccxt.binance, symbol: str, qty: float,
