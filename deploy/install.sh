@@ -103,6 +103,9 @@ sudo tee /etc/systemd/system/${SERVICE_NAME}.service > /dev/null << UNIT
 Description=Claude-Powered Multi-Coin Trading Bot
 After=network-online.target postgresql.service
 Wants=network-online.target
+# Give up after 5 failed starts in 5 minutes (a bad .env, a refused database)
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -111,8 +114,6 @@ WorkingDirectory=$APP_DIR
 ExecStart=$APP_DIR/venv/bin/python3 $APP_DIR/main.py
 Restart=always
 RestartSec=10
-StartLimitIntervalSec=300
-StartLimitBurst=5
 
 # Environment
 EnvironmentFile=$APP_DIR/.env

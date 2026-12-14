@@ -1156,5 +1156,44 @@ class OneDatabaseOneAccount(unittest.TestCase):
         load.assert_not_called()
 
 
+
+class PaperStartup(unittest.TestCase):
+    """Starting paper trading on a fresh database: the account check must not
+    see the paper account that startup itself opens as earlier history."""
+
+    def setUp(self):
+        import database
+        import paper_exchange as pe
+        from tests.test_paper import Market
+        self.state = {}
+
+        def history():    # database.has_trading_history over the dict
+            return any(k.startswith("position_") or k in ("spec_sleeve", pe.STATE_KEY)
+                       for k in self.state)
+        for p in (mock.patch.object(database, "get_state", lambda k: self.state.get(k)),
+                  mock.patch.object(database, "set_state",
+                                    lambda k, v: self.state.__setitem__(k, v)),
+                  mock.patch.object(database, "has_trading_history", history),
+                  mock.patch.object(main.md, "public_exchange", Market),
+                  mock.patch.multiple(config, EXCHANGE="binanceus", MODE="paper",
+                                      PAPER=True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_a_fresh_database_starts_and_restarts(self):
+        for _ in range(2):                                  # first start, then a restart
+            exchange, refused = main._open_account()
+            self.assertIsNone(refused)
+            self.assertTrue(getattr(exchange, "paper", False))
+        self.assertEqual(self.state[account.STATE_KEY], "binanceus:paper")
+
+    def test_a_database_of_another_account_is_still_refused(self):
+        self.state[account.STATE_KEY] = "binanceus:live"
+        exchange, refused = main._open_account()
+        self.assertIsNone(exchange)
+        self.assertIn("binanceus:live", refused)
+        self.assertNotIn("paper_account", self.state)       # nothing opened
+
+
 if __name__ == "__main__":
     unittest.main()

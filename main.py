@@ -3148,6 +3148,21 @@ async def cmd_orders(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ── Entry point ────────────────────────────────────────────────────────────
 
+def _open_account():
+    """(exchange, None), or (None, why not) when this database belongs to
+    another account than the one .env selects. The check runs before the
+    paper account is opened: opening one writes it to the database, and a
+    fresh database would then look as if it had trading history."""
+    exchange = None if config.PAPER else md.get_exchange()   # paper: no identity to read
+    try:
+        refused = account.check(exchange)   # one database, one trading account
+    except Exception as exc:
+        refused = f"couldn't check which account this database belongs to ({exc})"
+    if refused:
+        return None, refused
+    return exchange or md.get_exchange(), None
+
+
 def main():
     global exchange, tg_app
 
@@ -3165,14 +3180,10 @@ def main():
 
     db.init()
     try:
-        exchange = md.get_exchange()
+        exchange, refused = _open_account()
     except RuntimeError as exc:         # e.g. TESTNET=true on Binance.US
         logger.error("%s", exc)
         sys.exit(1)
-    try:
-        refused = account.check(exchange)   # one database, one trading account
-    except Exception as exc:
-        refused = f"couldn't check which account this database belongs to ({exc})"
     if refused:
         logger.error("Not starting: %s", refused)
         sys.exit(1)
