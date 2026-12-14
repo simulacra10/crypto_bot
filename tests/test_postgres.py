@@ -124,6 +124,18 @@ class Postgres(unittest.TestCase):
         self.assertFalse(j.drop("cbot-sell-t1"), "only one caller ever owns it")
         self.assertEqual(j.all(), {})
 
+    def test_the_previous_versions_pending_orders_move_into_the_journal(self):
+        import json
+        import order_journal
+        j = order_journal.DbJournal()
+        db.set_state(order_journal.LEGACY_KEY, json.dumps(
+            {"cbot-sell-l1": {"symbol": "ETH/USDT", "side": "sell", "ts": 1}}))
+        self.assertEqual(j.migrate(), 1)
+        self.assertEqual(j.get("cbot-sell-l1")["book"], "legacy")
+        self.assertIsNone(db.get_state(order_journal.LEGACY_KEY))
+        self.assertEqual(j.migrate(), 0)
+        j.drop("cbot-sell-l1")
+
     def test_two_settlers_of_one_order_book_it_once(self):
         """A /start recovery and a late dispatch settling the same fill: the
         second delete waits for the first transaction, then finds nothing."""

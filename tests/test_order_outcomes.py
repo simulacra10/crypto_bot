@@ -44,6 +44,10 @@ class Ex:
                        "type": "STOP_LOSS_LIMIT", "amount": 1.0, "remaining": 1.0,
                        "stopPrice": 2000.0, "price": 1990.0}]
         self.placed: list[dict] = []
+        self.cancel_error = None          # cancel_order raises this…
+        self.cancel_went_through = True   # …after cancelling anyway (a lost reply)
+        self.stop_lookup = None           # fetch_order by id: status, or an exception
+        self.reject_stops = False
         self.markets = {ETH: {"limits": {"amount": {"min": 0.0001}, "cost": {"min": 5.0}},
                               "info": {"orderTypes": ["MARKET", "STOP_LOSS_LIMIT"]}}}
 
@@ -58,11 +62,19 @@ class Ex:
 
     def cancel_order(self, oid, s):
         self.log.append(("cancel", oid))
+        if self.cancel_error and not self.cancel_went_through:
+            raise self.cancel_error
         self.stops = [o for o in self.stops if o["id"] != oid]
+        if self.cancel_error:
+            raise self.cancel_error
 
     def create_order(self, symbol, type, side, amount, price=None, params=None):
-        o = {"id": f"n{len(self.placed)}", "clientOrderId": (params or {}).get(
-            "newClientOrderId"), "side": side, "amount": amount, "type": type}
+        params = params or {}
+        if self.reject_stops:
+            raise ccxt.InvalidOrder("-2010 Stop price would trigger immediately")
+        o = {"id": f"n{len(self.placed)}", "clientOrderId": params.get("newClientOrderId"),
+             "side": side, "amount": amount, "remaining": amount, "type": type,
+             "stopPrice": params.get("stopPrice"), "price": price}
         self.placed.append(o)
         self.stops.append(o)
         self.log.append(("stop", amount))
@@ -102,6 +114,10 @@ class Ex:
         return self._fill("buy", cost / self.price, params)
 
     def fetch_order(self, oid, symbol, params=None):
+        if oid is not None:                       # a stop, by its order id
+            if isinstance(self.stop_lookup, Exception):
+                raise self.stop_lookup
+            return {"id": oid, "status": self.stop_lookup}
         if self.lookup_error:
             raise self.lookup_error
         cid = (params or {}).get("origClientOrderId")
@@ -424,6 +440,183 @@ class BotHalts(Harness):
         self.assertEqual(len(executor.JOURNAL.all()), 1, "kept for /start to settle")
 
 
+class ProtectionSurvives(Harness):
+    """Third audit, finding 1: a fill is booked, but the entry stays as a
+    protection task until the stop is verified on the exchange."""
+
+    def buy(self, existing=0.0):
+        return lambda: executor.spec_buy(self.ex, ETH, 50.0, 2500.0, 0.2, "STOP_LOSS_LIMIT",
+                                         existing, tp_pct=0.5)
+
+    def test_a_rejected_stop_keeps_a_protection_task(self):
+        self.ex.reject_stops = True
+        booked = []
+        r = asyncio.run(main._dispatch(self.buy(), booked.append))
+        self.assertTrue(r["success"])
+        self.assertEqual(len(booked), 1, "the fill is booked")
+        task = executor.JOURNAL.all()[r["journal_id"]]
+        self.assertTrue(task["booked"])
+        self.assertAlmostEqual(task["cover"]["stop_price"], 2000.0)
+        # the next start places the stop, verifies it, and only then clears the task
+        self.ex.reject_stops = False
+        self.assertIsNone(asyncio.run(main._settle_orders()))
+        self.assertEqual(executor.JOURNAL.all(), {})
+        self.assertEqual(booked and len(booked), 1, "not booked again")
+
+    def test_the_task_blocks_trading_while_the_stop_cant_be_placed(self):
+        self.ex.reject_stops = True
+        asyncio.run(main._dispatch(self.buy(), lambda r: None))
+        refusal = asyncio.run(main._settle_orders())
+        self.assertIn("fill is recorded", refusal)
+        self.assertEqual(len(executor.JOURNAL.all()), 1)
+
+    def test_a_sell_whose_remainder_lost_its_stop_keeps_a_task(self):
+        self.ex.stops[0].update(amount=1.0, remaining=1.0)
+        self.ex.reject_stops = True
+        r = asyncio.run(main._dispatch(
+            lambda: executor.take_profit_sell(self.ex, ETH, 0.4, 2000.0, 2500.0), None))
+        task = executor.JOURNAL.all()[r["journal_id"]]
+        self.assertAlmostEqual(task["cover"]["qty"], 0.6)
+
+    def test_a_later_whole_position_stop_replaces_the_task(self):
+        self.ex.reject_stops = True
+        asyncio.run(main._dispatch(self.buy(), lambda r: None))
+        self.ex.reject_stops = False
+        asyncio.run(main._dispatch(self.buy(existing=1.02), lambda r: None))
+        self.assertEqual(executor.JOURNAL.all(), {})
+
+    def test_the_cover_is_journaled_before_the_stop_is_placed(self):
+        """A crash between fill and stop leaves the exact cover, not a guess."""
+        seen = []
+        real = self.ex.create_order
+
+        def spy(**kw):
+            seen.append({k: v.get("cover") for k, v in executor.JOURNAL.all().items()})
+            return real(**kw)
+        self.ex.create_order = spy
+        executor.spec_buy(self.ex, ETH, 50.0, 2500.0, 0.2, "STOP_LOSS_LIMIT", 1.0)
+        cover = list(seen[0].values())[0]
+        self.assertAlmostEqual(cover["qty"], 1.02)
+
+
+class StrictVerification(Harness):
+    """Finding 2: any tagged sell order no longer counts as protection."""
+
+    def crashed_buy(self, existing, filled, **extra):
+        self.journal("cbot-buy-v", side="buy", book="spec", cost=filled * 2500.0,
+                     stop_pct=0.2, stop_type="STOP_LOSS_LIMIT", existing=existing, **extra)
+        self.executed("cbot-buy-v", "buy", filled)
+
+    def test_an_old_stop_over_the_old_position_is_not_enough(self):
+        self.ex.eth = 1.5                       # 1.0 before, 0.5 bought, then a crash
+        self.crashed_buy(existing=1.0, filled=0.5)
+        self.assertIsNone(asyncio.run(main._settle_orders()))
+        stops = [o for o in self.ex.stops if executor.is_bot_order(o)]
+        self.assertEqual(len(stops), 1)
+        self.assertAlmostEqual(float(stops[0]["amount"]), 1.5)
+
+    def test_a_tagged_order_that_isnt_a_stop_doesnt_count(self):
+        self.ex.stops = [{"id": "t1", "clientOrderId": "cbot-tp-1", "side": "sell",
+                          "type": "LIMIT", "amount": 1.0, "remaining": 1.0, "price": 3000.0}]
+        self.journal("cbot-sell-w", side="sell", book="core", qty=1.0,
+                     protect=executor._protect_list([{
+                         "id": "s1", "side": "sell", "type": "STOP_LOSS_LIMIT",
+                         "amount": 1.0, "remaining": 1.0, "stopPrice": 2000.0,
+                         "price": 1990.0}]))
+        self.assertIsNone(asyncio.run(main._settle_orders()))
+        self.assertEqual(len(self.ex.placed), 1, "a real stop was placed")
+
+    def test_a_stop_far_under_the_intended_trigger_doesnt_count(self):
+        cover = executor.make_cover(1.0, 2000.0)
+        self.ex.stops[0]["stopPrice"] = 1500.0
+        self.assertIn("covers 0", executor.protection_gap(self.ex, ETH, cover))
+        self.ex.stops[0]["stopPrice"] = 1990.0     # within 1%: fine
+        self.assertIsNone(executor.protection_gap(self.ex, ETH, cover))
+
+    def test_a_recovered_buy_covers_the_position_not_the_whole_balance(self):
+        self.ex.eth = 5.02                      # 5 ETH that aren't the sleeve's
+        self.ex.stops = []
+        self.crashed_buy(existing=0.0, filled=0.02)
+        asyncio.run(main._settle_orders())
+        self.assertAlmostEqual(float(self.ex.placed[0]["amount"]), 0.02)
+
+    def test_a_price_already_under_the_stop_is_reported_not_papered_over(self):
+        self.ex.stops = []
+        self.crashed_buy(existing=0.0, filled=0.02)
+        self.ex.price = 1900.0
+        refusal = asyncio.run(main._settle_orders())
+        self.assertIn("already under the stop", refusal)
+        self.assertEqual(len(self.positions) + len(ss.load()["positions"]), 1,
+                         "the fill is booked; only protection is owed")
+
+
+class AmbiguousCancel(unittest.TestCase):
+    """Finding 3: a cancel whose reply is lost is looked up before going on."""
+
+    def setUp(self):
+        self.ex = Ex()
+        self.ex.cancel_error = ccxt.RequestTimeout("cancel timed out")
+
+    def sell(self):
+        return executor.take_profit_sell(self.ex, ETH, 1.0, 2000.0, 2500.0)
+
+    def test_a_cancel_that_went_through_is_put_back_after_a_failed_sell(self):
+        self.ex.stop_lookup = "canceled"
+        self.ex.execute = False
+        self.ex.on_send = ccxt.InsufficientFunds("-2010")
+        r = self.sell()
+        self.assertFalse(r["success"])
+        self.assertEqual(len(self.ex.placed), 1, "before: skipped, the stop was lost")
+        self.assertEqual(executor.JOURNAL.all(), {}, "closed once the stop is verified")
+
+    def test_a_cancel_that_cant_be_confirmed_stops_the_sell(self):
+        self.ex.stop_lookup = ccxt.NetworkError("down")
+        r = self.sell()
+        self.assertFalse(r["success"])
+        self.assertNotIn(("send", "sell"), self.ex.log)
+        self.assertTrue(r["stop_lost"])
+        self.assertEqual(len(executor.JOURNAL.all()), 1, "kept for recovery to verify")
+
+    def test_a_failed_sell_whose_stop_cant_be_put_back_keeps_its_entry(self):
+        self.ex.cancel_error = None
+        self.ex.reject_stops = True
+        self.ex.execute = False
+        self.ex.on_send = ccxt.InsufficientFunds("-2010")
+        r = self.sell()
+        self.assertTrue(r["stop_lost"])
+        self.assertEqual(len(executor.JOURNAL.all()), 1)
+
+
+class LegacyOrders(Harness):
+    """Finding 4: orders the previous version left under pending_orders."""
+
+    def test_a_legacy_sell_blocks_trading_until_settled_by_hand(self):
+        self.journal("cbot-sell-old", side="sell", book="legacy")
+        refusal = asyncio.run(main._settle_orders())
+        self.assertIn("previous version", refusal)
+        self.assertIn("/orders drop cbot-sell-old", refusal)
+        self.assertIn("cbot-sell-old", executor.JOURNAL.all())
+
+    def test_a_legacy_buy_that_never_reached_the_exchange_is_settled(self):
+        self.journal("cbot-buy-old", side="buy", book="legacy")
+        self.assertIsNone(asyncio.run(main._settle_orders()))
+
+    def test_a_legacy_fill_is_never_booked_by_guess(self):
+        self.journal("cbot-buy-old2", side="buy", book="legacy")
+        self.executed("cbot-buy-old2", "buy", 0.02)
+        self.assertIsNotNone(asyncio.run(main._settle_orders()))
+        self.assertEqual(self.positions, [])
+
+    def test_the_journal_migrates_them_first(self):
+        class Migrating(executor.MemoryJournal):
+            def migrate(self):
+                self.put("cbot-sell-old3", {"symbol": ETH, "side": "sell", "ts": 0,
+                                            "book": "legacy"})
+                return 1
+        executor.JOURNAL = Migrating()
+        self.assertIsNotNone(asyncio.run(main._settle_orders()))
+
+
 class PaperLookup(unittest.TestCase):
     def test_paper_orders_can_be_found_by_client_id(self):
         from tests.test_paper import SOL, account as paper_account
@@ -521,6 +714,17 @@ class OneDatabaseOneAccount(unittest.TestCase):
         self.live()
         self.assertIsNone(account.check(self.exchange(111)))
         self.assertEqual(self.state[account.ID_KEY], "uid:111")
+
+    # third audit, finding 5
+    def test_a_legacy_live_database_with_history_must_be_bound_explicitly(self):
+        self.state[account.STATE_KEY] = "binanceus:live"
+        self.history = True
+        self.live()
+        why = account.check(self.exchange(111))
+        self.assertIn("account.py bind", why)
+        self.assertNotIn(account.ID_KEY, self.state, "nothing adopted")
+        account.bind(self.exchange(111))
+        self.assertIsNone(account.check(self.exchange(111)))
 
     def test_startup_refuses_a_mismatch_before_anything_else(self):
         self.state[account.STATE_KEY] = "binanceus:live"

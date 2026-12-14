@@ -83,11 +83,19 @@ def check(exchange=None) -> str | None:
                 f"({have_id}; the API key in .env is for {ident}). Positions, spec exits "
                 f"and trade history would carry across. {USE_SEPARATE}, or put back that "
                 f"account's key.")
+    if ident and not have_id and have is not None and db.has_trading_history():
+        # bound before exchange accounts were recorded, with history: whose?
+        # The key in .env may not be the account that history came from.
+        return (f"this database was bound to {have} before exchange accounts were "
+                f"recorded, and it has trading history. It can't tell whether that "
+                f"history is from the {config.EXCHANGE_NAME} account of the API key in "
+                f".env ({ident}). If it is, stop the bot and run: venv/bin/python "
+                f"account.py bind. If not: {USE_SEPARATE}.")
     if have is None:
         db.set_state(STATE_KEY, want)
         logger.info("Database bound to the %s account", want)
     if ident and not have_id:
-        db.set_state(ID_KEY, ident)    # first start, or a binding from before ids
+        db.set_state(ID_KEY, ident)    # a new database, or an old one with no history
         logger.info("Database bound to %s account %s", config.EXCHANGE_NAME, ident)
     return None
 

@@ -214,7 +214,7 @@ All Claude API calls are **logged** to the database with full prompt + response 
 | **Hard Ceilings** | `/risk` can't go above `config.RISK_CEILINGS`, and circuit breakers can only be tightened from chat |
 | **Grid/DCA Strategy** | **Off by default, and testnet only** (`GRID_ENABLED` is ignored in live mode, so it never runs on Binance.US): it trades without approval |
 | **Your Own Orders** | The bot tags every order it places and only ever cancels orders with its tag, so orders you place by hand are left alone. On a binance.com account the bot traded before tagging, cancel its old untagged stops by hand |
-| **Order Journal** | Every market order is written to the database before anything happens (for a sell, before its stop-loss comes off, with that stop) and carries its own id. Its fill is recorded, and the entry deleted, in one database transaction, so a fill is booked exactly once even across a crash. If the exchange's answer is lost (a timeout, a server error, a fill that isn't final), the bot looks the order up by its id; if it still can't tell, it **halts** without changing any record. See [Interrupted orders](#interrupted-orders) |
+| **Order Journal** | Every market order is written to the database before anything happens (for a sell, before its stop-loss comes off, with that stop) and carries its own id. Its fill is recorded, and the entry deleted, in one database transaction, so a fill is booked exactly once even across a crash. If the position's stop-loss isn't in place afterwards, the entry stays as a protection task until a stop is verified on the exchange. If the exchange's answer is lost (a timeout, a server error, a fill that isn't final), the bot looks the order up by its id; if it still can't tell, it **halts** without changing any record. See [Interrupted orders](#interrupted-orders) |
 | **One Database per Account** | A database belongs to one exchange, one mode (paper, testnet or live) and, for testnet and live, one exchange account. The bot refuses to start on a database recorded for another, so paper positions, history and halts never drive live trades, nor one account's another's |
 | **Flash Crash Detection** | >2% drop in 5min → emergency alert + immediate analysis |
 | **Allocation Caps** | BTC max 60%, ETH max 25%, other coins max 15% each, total crypto max 80%. Trade size: BTC $6–15, ETH $6–10, alts $6–8 |
@@ -461,7 +461,7 @@ The database records which account it belongs to the first time the bot starts o
 
 The exchange account is recognised by its user id where the exchange reports one, so a new API key for the same account just works. Where it doesn't, the bot falls back to a fingerprint of the API key: after rotating the key, stop the bot and run `venv/bin/python account.py bind --force` to confirm it's the same account.
 
-A database with trading history from before this check isn't bound yet, so the bot refuses it until you say whose it is. If it belongs to the account `.env` selects, stop the bot and run `venv/bin/python account.py bind`.
+A database with trading history from before this check isn't bound yet, so the bot refuses it until you say whose it is. If it belongs to the account `.env` selects, stop the bot and run `venv/bin/python account.py bind`. The same goes for a testnet or live database bound before exchange accounts were recorded: with trading history, it won't adopt whatever API key is in `.env` until you confirm with `account.py bind`.
 
 ### Approving trades (live mode)
 
@@ -536,9 +536,11 @@ While stopped or halted, no buy goes through: core trades and spec buys are refu
 An order interrupted by a crash, a database error or an exchange that won't confirm the outcome stays in the order journal. On every boot and every `/start`, before trading, the bot settles each one:
 
 - It looks the order up on the exchange by its id. Not there: it never went out. Filled: the fill is recorded now, in the ledger it was for (core or spec), exactly once.
-- It makes sure the coin has its stop-loss: one the sell had taken off is put back, and one a buy hadn't placed yet is placed.
+- It makes sure the position has the stop-loss the bot meant it to have: one a sell had taken off is put back, one a buy hadn't placed yet is placed. A stop only counts if it is the bot's, is a stop-loss order, sits under the market and no more than 1% under the intended trigger, and covers the position: after an add-on buy, the old stop over the old quantity isn't enough. A buy's stop covers what the bot holds in that position, never other coins in the account.
 
-You get a message listing what was settled. An order it can't settle (the exchange is unreachable, or the order isn't final yet) keeps trading off: `/start` says why and tries again each time, and `/orders` lists what's waiting. If one can never be settled, check it on the exchange by its id, fix the records by hand if it filled, then `/orders drop ID`.
+A fill whose stop-loss couldn't be placed (rejected, say) is recorded straight away, and its entry stays as a protection task: every start tries the stop again, and trading stays off until it's in place. The same happens when cancelling a stop gets no answer and the stop's state can't be read: the sell isn't sent on a guess.
+
+You get a message listing what was settled. Orders an older version of this branch left unsettled (under `pending_orders`) are moved into the journal on the first start; since that version didn't record where they belonged, they're settled by hand. An order it can't settle (the exchange is unreachable, or the order isn't final yet) keeps trading off: `/start` says why and tries again each time, and `/orders` lists what's waiting. If one can never be settled, check it on the exchange by its id, fix the records by hand if it filled, then `/orders drop ID`.
 
 ---
 

@@ -96,6 +96,10 @@ class MemoryJournal:
     def put(self, cid: str, entry: dict) -> None:
         self._entries[cid] = dict(entry)
 
+    def get(self, cid: str) -> dict | None:
+        e = self._entries.get(cid)
+        return dict(e) if e is not None else None
+
     def drop(self, cid: str) -> bool:
         """Delete the entry; True if it was there (the caller now owns it)."""
         return self._entries.pop(cid, None) is not None
@@ -229,39 +233,139 @@ def _protect_list(orders: list[dict]) -> list[dict]:
     return out
 
 
-def has_bot_stop(exchange, symbol: str) -> bool:
-    return any(is_bot_order(o) and o.get("side") == "sell"
-               for o in exchange.fetch_open_orders(symbol))
+# ── Protection ───────────────────────────────────────────────────────────────
+# What a position should be covered by is a "cover": the quantity, the stop
+# trigger and the order type the bot meant to place. Each operation journals
+# its cover right after the fill, before placing the stop; if the stop isn't
+# then in place, the fill is still booked but the entry stays as a protection
+# task (main._dispatch). Recovery clears it only once protection_gap() finds
+# the cover on the exchange.
+
+STOP_TYPES = frozenset({"STOP_LOSS", "STOP_LOSS_LIMIT"})
+STOP_MATCH_TOL = 0.01       # a stop may sit this far under the intended trigger
 
 
-def ensure_protected(exchange, symbol: str, entry: dict, filled: float,
-                     avg_price: float | None) -> bool:
-    """Recovery: after an interrupted operation, make sure what's held on
-    `symbol` has the stop it had (a sell) or was to get (a buy). False if
-    a stop is missing and couldn't be placed."""
+class StopUncertain(Exception):
+    """A stop's cancellation got no answer and its state couldn't be read."""
+
+    def __init__(self, msg: str, cancelled: list[dict]):
+        super().__init__(msg)
+        self.cancelled = cancelled          # the ones confirmed cancelled before it
+
+
+def _order_type(o: dict) -> str:
+    return str((o.get("info") or {}).get("type") or o.get("type") or "").upper()
+
+
+def _trigger(o: dict) -> float:
+    return float(o.get("stopPrice") or o.get("triggerPrice")
+                 or (o.get("info") or {}).get("stopPrice") or 0)
+
+
+def make_cover(qty: float, stop_price, stop_type: str | None = None,
+               limit_gap: float | None = None, whole: bool = False) -> dict | None:
+    """A cover, or None when there's nothing to protect or no stop was asked
+    for. whole=True: it covers the whole position (a later one replaces it)."""
+    if not stop_price or qty <= 0:
+        return None
+    return {"qty": float(qty), "stop_price": float(stop_price),
+            "stop_type": stop_type or "STOP_LOSS_LIMIT",
+            "limit_gap": float(0.001 if limit_gap is None else limit_gap), "whole": whole}
+
+
+def cover_from_orders(orders: list[dict], qty: float | None = None) -> dict | None:
+    """The cover a set of the bot's stops gave (all of it, or `qty`): their
+    total at the lowest trigger among them."""
+    stops = [o for o in orders if _order_type(o) in STOP_TYPES and _trigger(o) > 0]
+    if not stops:
+        return None
+    total = sum(float(o.get("remaining") or o.get("amount") or 0) for o in stops)
+    low = min(stops, key=_trigger)
+    gap = None
+    if _order_type(low) == "STOP_LOSS_LIMIT" and low.get("price"):
+        gap = max(0.0, 1 - float(low["price"]) / _trigger(low))
+    return make_cover(total if qty is None else min(qty, total), _trigger(low),
+                      _order_type(low), gap)
+
+
+def protection_gap(exchange, symbol: str, cover: dict | None) -> str | None:
+    """None if `cover` is in place on the exchange, else what's missing.
+
+    In place means: the bot's own sell orders of a stop type, each with a
+    working trigger — under the market, and not more than STOP_MATCH_TOL
+    under the intended one — together covering the intended quantity, or
+    all that's held if that's less. Any tagged order no longer passes."""
+    if not cover:
+        return None
     base = symbol.split("/")[0]
     held = _held_total(exchange, base)
     if held is None:
         raise RuntimeError(f"couldn't read the {base} balance")
-    price = avg_price or entry.get("price") or 0
-    if held <= 0 or (price and held * price < _min_notional(exchange, symbol)):
-        return True                     # nothing (sellable) left to protect
-    if has_bot_stop(exchange, symbol):
-        return True
-    if entry["side"] == "sell":
-        protect = entry.get("protect") or []
-        return not protect or _restore_orders(exchange, symbol, protect, max_amount=held)
-    if filled <= 0:
-        return True                     # a buy that didn't fill changed nothing
-    stop = entry.get("stop_price")
-    if not stop and entry.get("stop_pct") is not None and avg_price:
-        stop = avg_price * (1 - float(entry["stop_pct"]))
-    if not stop:
-        return True                     # no stop was asked for
-    exits = _place_exit_orders(exchange, symbol, _amount_to_precision(exchange, symbol, held),
-                               float(stop), stop_type=entry.get("stop_type") or "STOP_LOSS_LIMIT",
-                               limit_gap=float(entry.get("limit_gap") or 0.001))
-    return bool(exits.get("stop_protected"))
+    need = _amount_to_precision(exchange, symbol, min(float(cover["qty"]), held))
+    price = float(exchange.fetch_ticker(symbol)["last"])
+    if need <= 0 or need * price < _min_notional(exchange, symbol):
+        return None                     # nothing (sellable) left to protect
+    if cover["stop_price"] >= price:
+        return (f"the price (${price:,.8g}) is already under the stop it needs "
+                f"(${cover['stop_price']:,.8g})")
+    floor = cover["stop_price"] * (1 - STOP_MATCH_TOL)
+    covered = sum(float(o.get("remaining") or o.get("amount") or 0)
+                  for o in exchange.fetch_open_orders(symbol)
+                  if is_bot_order(o) and o.get("side") == "sell"
+                  and _order_type(o) in STOP_TYPES and floor <= _trigger(o) < price)
+    if covered >= need * (1 - 1e-6):
+        return None
+    return (f"its stop-loss covers {covered:.8g} of {need:.8g} {base} "
+            f"(at ${cover['stop_price']:,.8g} or tighter)")
+
+
+def protect(exchange, symbol: str, cover: dict | None) -> str | None:
+    """Put `cover` in place unless it already is. None once verified on the
+    exchange, else what's still missing."""
+    gap = protection_gap(exchange, symbol, cover)
+    if gap is None or "already under" in gap:
+        return gap
+    held = _held_total(exchange, symbol.split("/")[0]) or 0.0
+    qty = _amount_to_precision(exchange, symbol, min(float(cover["qty"]), held))
+    _place_exit_orders(exchange, symbol, qty, cover["stop_price"],
+                       stop_type=cover["stop_type"], limit_gap=cover["limit_gap"])
+    return protection_gap(exchange, symbol, cover)
+
+
+def recovery_cover(entry: dict, filled: float, avg_price: float | None) -> dict | None:
+    """What an interrupted operation's position should be covered by: the
+    cover it journaled after its fill, else the one it was about to create —
+    for a buy, the position it added to plus the fill (never the whole
+    balance, which may hold coins that aren't this position's); for a sell,
+    what its released stop covered, less what was sold."""
+    if entry.get("cover"):
+        return entry["cover"]
+    if entry["side"] == "buy":
+        if filled <= 0:
+            return None                 # a buy that didn't fill changed nothing
+        stop = entry.get("stop_price")
+        if not stop and entry.get("stop_pct") is not None and avg_price:
+            stop = avg_price * (1 - float(entry["stop_pct"]))
+        return make_cover(float(entry.get("existing") or 0) + filled, stop,
+                          entry.get("stop_type"), entry.get("limit_gap"), whole=True)
+    base = cover_from_orders(entry.get("protect") or [])
+    if not base:
+        return None
+    return make_cover(base["qty"] - filled, base["stop_price"], base["stop_type"],
+                      base["limit_gap"])
+
+
+def _note_cover(cid: str, result: dict, cover: dict | None) -> None:
+    """Journal the cover an operation is about to put in place (right after
+    its fill, before the stop), so a crash in between leaves recovery the
+    exact quantity and trigger. Best effort: recovery can work it out."""
+    result["cover"] = cover
+    try:
+        entry = JOURNAL.get(cid)
+        if entry is not None:
+            JOURNAL.put(cid, {**entry, "cover": cover})
+    except Exception as exc:
+        logger.warning("Couldn't journal the stop for order %s: %s", cid, exc)
 
 
 def _held_total(exchange, base: str) -> float | None:
@@ -336,11 +440,34 @@ def _market_sell(exchange: ccxt.binance, symbol: str, qty: float, price: float,
         resting = []
     cid = _begin(symbol, "sell", guard, qty=qty, price=price,
                  protect=_protect_list(resting), **journal)
-    cancelled = _cancel(exchange, symbol, resting)
+    released = cover_from_orders(resting)     # what the stop covered before
 
-    def put_back(max_amount=None) -> None:
-        if cancelled and not _restore_orders(exchange, symbol, cancelled, max_amount=max_amount):
+    def put_back(orders, max_amount=None) -> None:
+        if orders and not _restore_orders(exchange, symbol, orders, max_amount=max_amount):
             result["stop_lost"] = True
+
+    try:
+        cancelled = _cancel(exchange, symbol, resting)
+    except StopUncertain as e:
+        # A stop may or may not still be resting: don't sell on that. Put back
+        # what was surely cancelled; the entry stays for recovery to verify.
+        put_back(e.cancelled)
+        result["stop_lost"] = True
+        raise
+
+    def nothing_sold() -> None:
+        """Put the stop back; close the entry only once it's verified."""
+        put_back(cancelled)
+        try:
+            gap = protection_gap(exchange, symbol, released)
+        except Exception as exc:
+            gap = f"couldn't check it ({exc})"
+        if gap is None:
+            result.pop("stop_lost", None)
+            _end(cid)
+        else:
+            result["stop_lost"] = True
+            logger.error("%s: stop-loss not verified after the failed sell — %s", symbol, gap)
 
     result["submitted"] = True
     try:
@@ -348,17 +475,13 @@ def _market_sell(exchange: ccxt.binance, symbol: str, qty: float, price: float,
                         lambda p: exchange.create_market_sell_order(symbol, qty, p), guard)
     except OrderOutcomeUnknown as e:
         result["outcome_unknown"] = e.cid
-        put_back(_held_total(exchange, base))     # a stop only over what's still held
+        put_back(cancelled, _held_total(exchange, base))   # a stop only over what's held
         raise
     except Exception:
-        put_back()
-        if not result.get("stop_lost"):
-            _end(cid)                   # nothing sold, the stop is back
+        nothing_sold()
         raise
     if _filled_qty(order) <= 0:
-        put_back()
-        if not result.get("stop_lost"):
-            _end(cid)
+        nothing_sold()
         raise RuntimeError(f"sell of {qty:.8g} {base} did not fill "
                            f"(status {order.get('status')})")
     return order, cid, cancelled
@@ -378,14 +501,36 @@ def _base_fee(order: dict, symbol: str) -> float:
 
 
 def _cancel(exchange: ccxt.binance, symbol: str, orders: list[dict]) -> list[dict]:
-    """Cancel these (the bot's) orders; return the ones actually cancelled."""
+    """
+    Cancel these (the bot's) orders; return the ones now cancelled.
+
+    A failed cancel isn't proof the order is still resting: the exchange may
+    have cancelled it and the answer been lost. So the order is looked up —
+    cancelled or expired counts as cancelled, open means it still covers the
+    coins, closed means it fired. If its state can't be read, StopUncertain
+    (carrying the ones cancelled so far): the caller must not go on as if
+    the stop were either there or gone.
+    """
     cancelled = []
     for o in orders:
         try:
             exchange.cancel_order(o["id"], symbol)
             cancelled.append(o)
+            continue
         except Exception as exc:
-            logger.debug("Could not cancel order %s: %s", o.get("id"), exc)
+            error = exc
+        try:
+            status = (exchange.fetch_order(o["id"], symbol) or {}).get("status")
+        except Exception as look_exc:
+            raise StopUncertain(f"{symbol} stop {o.get('id')}: the cancel failed ({error}) "
+                                f"and its state couldn't be read ({look_exc})", cancelled)
+        logger.info("%s order %s: cancel failed (%s); it is %s", symbol, o.get("id"),
+                    error, status)
+        if status in ("canceled", "cancelled", "expired"):
+            cancelled.append(o)
+        elif status not in ("open", "closed"):
+            raise StopUncertain(f"{symbol} stop {o.get('id')}: the cancel failed ({error}) "
+                                f"and it is {status}", cancelled)
     return cancelled
 
 
@@ -399,21 +544,19 @@ def _cancel_open_orders(exchange: ccxt.binance, symbol: str) -> list[dict]:
     balance. Keep the returned orders so _restore_orders() can put the stop
     back if the sell then fails.
     """
-    cancelled = []
     try:
-        for o in exchange.fetch_open_orders(symbol):
-            if not is_bot_order(o):
-                logger.info("Leaving %s order %s alone — not placed by the bot",
-                            symbol, o.get("id"))
-                continue
-            try:
-                exchange.cancel_order(o["id"], symbol)
-                cancelled.append(o)
-            except Exception as exc:
-                logger.debug("Could not cancel order %s: %s", o.get("id"), exc)
+        orders = exchange.fetch_open_orders(symbol)
     except Exception as exc:
         logger.debug("Could not list open orders for %s: %s", symbol, exc)
-    return cancelled
+        return []
+    mine = []
+    for o in orders:
+        if is_bot_order(o):
+            mine.append(o)
+        else:
+            logger.info("Leaving %s order %s alone — not placed by the bot",
+                        symbol, o.get("id"))
+    return _cancel(exchange, symbol, mine)      # raises StopUncertain if it can't tell
 
 
 def _restore_orders(exchange: ccxt.binance, symbol: str, orders: list[dict],
@@ -476,8 +619,15 @@ def _place_exit_orders(exchange: ccxt.binance, symbol: str,
 
     # Cancel any existing open orders for this symbol so the bracket doesn't
     # accumulate (MAX_NUM_ALGO_ORDERS) — we re-place one covering the whole
-    # position below.
-    _cancel_open_orders(exchange, symbol)
+    # position below. If an old stop's state can't be told, placing a second
+    # could double-commit the coins: report unprotected (the journal keeps
+    # the protection task, and recovery verifies what's really there).
+    try:
+        _cancel_open_orders(exchange, symbol)
+    except StopUncertain as exc:
+        logger.warning("Stop-loss not placed — %s", exc)
+        result["stop_uncertain"] = True
+        return result
 
     # Protective stop-loss ONLY. We deliberately do NOT place a separate
     # take-profit: on spot, a whole-position stop reserves the entire base
@@ -607,7 +757,8 @@ def spec_buy(exchange: ccxt.binance, symbol: str, usd: float, price: float,
         result["submitted"] = True
         filled, cost, order, cid = _market_buy(
             exchange, symbol, usd, price, guard, book="spec", stop_pct=stop_pct,
-            stop_type=stop_type, tp_pct=tp_pct, limit_gap=config.SPEC_STOP_LIMIT_GAP)
+            stop_type=stop_type, tp_pct=tp_pct, limit_gap=config.SPEC_STOP_LIMIT_GAP,
+            existing=max(0.0, existing_qty))
         fill_price = cost / filled if filled else price
         result.update(success=True, amount_usd=cost, btc_amount=filled, order=order,
                       fill_price=fill_price, journal_id=cid)
@@ -632,6 +783,8 @@ def spec_buy(exchange: ccxt.binance, symbol: str, usd: float, price: float,
             except Exception as exc:
                 logger.debug("Balance check for %s stop failed: %s", symbol, exc)
         stop_qty = _amount_to_precision(exchange, symbol, cover)
+        _note_cover(cid, result, make_cover(stop_qty, fill_price * (1 - stop_pct), stop_type,
+                                            config.SPEC_STOP_LIMIT_GAP, whole=True))
         exits = _place_exit_orders(exchange, symbol, stop_qty, fill_price * (1 - stop_pct),
                                    stop_type=stop_type, limit_gap=config.SPEC_STOP_LIMIT_GAP)
         result["stop_order"] = exits.get("stop_loss_order")
@@ -639,6 +792,7 @@ def spec_buy(exchange: ccxt.binance, symbol: str, usd: float, price: float,
         result["stop_qty"] = stop_qty
     else:
         result["stop_protected"] = True   # no stop was asked for — nothing missing
+    result["protected"] = result["stop_protected"]
     return result
 
 
@@ -703,6 +857,8 @@ def take_profit_sell(exchange: ccxt.binance, symbol: str, qty: float,
     # or coins held beyond the tracked qty — must get its stop back.
     covered = sum(float(o.get("remaining") or o.get("amount") or 0) for o in cancelled)
     left = _amount_to_precision(exchange, symbol, covered - filled_qty)
+    if cancelled and left > 0 and left * price >= min_notional:
+        _note_cover(cid, result, cover_from_orders(cancelled, qty=left))
     if cancelled and left > 0:
         if left * price < min_notional:
             logger.info("Take-profit: %.8g %s left is below the exchange minimum — "
@@ -711,6 +867,7 @@ def take_profit_sell(exchange: ccxt.binance, symbol: str, qty: float,
             result["reprotected_qty"] = left
         else:
             result["stop_lost"] = True
+    result["protected"] = not result.get("stop_lost")
     return result
 
 
@@ -869,7 +1026,7 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
             # by quote amount: spends at most `amount` whatever the price does
             filled_qty, filled_usd, order, cid = _market_buy(
                 exchange, symbol, amount, price, guard, book="core",
-                stop_price=risk.stop_loss_price or None)
+                stop_price=risk.stop_loss_price or None, existing=portfolio["btc"])
             result.update({
                 "success": True, "amount_usd": filled_usd,
                 "btc_amount": filled_qty, "order": order, "journal_id": cid,
@@ -891,12 +1048,15 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
                 except Exception as exc:
                     logger.debug("Balance check for %s stop failed: %s", symbol, exc)
                 total_qty = _amount_to_precision(exchange, symbol, cover)
+                _note_cover(cid, result, make_cover(total_qty, risk.stop_loss_price,
+                                                    whole=True))
                 exit_orders = _place_exit_orders(
                     exchange, symbol, total_qty, risk.stop_loss_price,
                 )
                 result["stop_order"] = exit_orders.get("stop_loss_order")
                 result["tp_order"] = exit_orders.get("take_profit_order")
                 result["stop_protected"] = exit_orders.get("stop_protected", False)
+            result["protected"] = result.get("stop_protected", risk.stop_loss_price <= 0)
 
         except Exception as e:
             result["error"] = str(e)
@@ -979,12 +1139,14 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
             # Protect the REMAINING long after the trim (prior holding − sold).
             remaining_qty = _amount_to_precision(exchange, symbol, max(0.0, portfolio["btc"] - filled_qty))
             if long_stop > 0 and remaining_qty > 0:
+                _note_cover(cid, result, make_cover(remaining_qty, long_stop, whole=True))
                 exit_orders = _place_exit_orders(
                     exchange, symbol, remaining_qty, long_stop,
                 )
                 result["stop_order"] = exit_orders.get("stop_loss_order")
                 result["tp_order"] = exit_orders.get("take_profit_order")
                 result["stop_protected"] = exit_orders.get("stop_protected", False)
+            result["protected"] = result.get("stop_protected", True)
 
         except Exception as e:
             result["error"] = str(e)

@@ -168,15 +168,24 @@ async def _dispatch(call, book=None) -> dict:
     `book(result)` writes the records. For a fill (result["journal_id"]) it
     runs in one transaction with deleting the journal entry, and only if this
     call deleted it — so a fill is booked exactly once: here, or by recovery.
+
+    A fill whose stop-loss isn't in place (rejected, or its old stop's state
+    unknown) keeps its entry, in the same transaction, as a protection task:
+    marked booked, with the cover it needs. Recovery clears it only once that
+    stop is verified on the exchange. A later whole-position stop on the same
+    coin that is in place replaces such tasks.
     """
     async def run():
         result = await asyncio.to_thread(call)
         cid = result.get("journal_id")
         try:
             with db.atomic():
+                entry = executor.JOURNAL.get(cid) if cid else None
                 owned = executor.JOURNAL.drop(cid) if cid else True
                 if book is not None and owned:
                     book(result)
+                if cid and owned and entry is not None:
+                    _keep_protection_task(cid, entry, result)
         except Exception as exc:
             if not cid:
                 raise
@@ -188,6 +197,20 @@ async def _dispatch(call, book=None) -> dict:
     _inflight.add(task)
     task.add_done_callback(_inflight.discard)
     return await asyncio.shield(task)
+
+
+def _keep_protection_task(cid: str, entry: dict, result: dict) -> None:
+    """Inside _dispatch's transaction, after booking a fill."""
+    cover = result.get("cover") or entry.get("cover")
+    if not result.get("protected", True):
+        executor.JOURNAL.put(cid, {**entry, "booked": True, "cover": cover,
+                                   "ts": int(time.time())})
+        logger.error("%s: fill recorded, stop-loss not in place — kept as a protection "
+                     "task (%s)", entry.get("symbol"), cid)
+    elif cover and cover.get("whole"):
+        for other, e in executor.JOURNAL.all().items():
+            if e.get("booked") and e.get("symbol") == entry.get("symbol"):
+                executor.JOURNAL.drop(other)      # this stop covers the whole position
 
 
 async def _halt_unbooked(result: dict, exc: Exception) -> None:
@@ -246,25 +269,58 @@ def _book_recovered(cid: str, e: dict, filled: float, cost: float) -> None:
 def _recover_one(cid: str, e: dict) -> tuple[bool, str]:
     """Settle one journal entry: (settled?, what happened)."""
     symbol = e["symbol"]
+    if e.get("book") == "legacy":
+        return _recover_legacy(cid, e)
+    if e.get("booked"):                 # fill recorded; its stop-loss wasn't verified
+        if not e.get("cover"):
+            return False, ("its fill is recorded, but not the stop-loss it needs — "
+                           "check the position's stop by hand")
+        gap = executor.protect(exchange, symbol, e["cover"])
+        if gap:
+            return False, f"its fill is recorded; {gap}"
+        executor.JOURNAL.drop(cid)
+        return True, "its stop-loss is now in place"
+
     order = executor.lookup_order(exchange, symbol, cid)       # raises → unsettled
     if order is not None and not executor.is_final(order):
         return False, f"still {order.get('status')} on {config.EXCHANGE_NAME}"
     filled, cost = (executor.fill_amounts(exchange, order, symbol, e["side"])
                     if order is not None else (0.0, 0.0))
-    if not executor.ensure_protected(exchange, symbol, e, filled,
-                                     cost / filled if filled else None):
-        return False, "its stop-loss is missing and couldn't be placed"
+    cover = executor.recovery_cover(e, filled, cost / filled if filled else None)
+    gap = executor.protect(exchange, symbol, cover)
     with db.atomic():
-        if executor.JOURNAL.drop(cid) and filled > 0:   # booked by nobody else
-            _book_recovered(cid, e, filled, cost)
-    if filled > 0:
-        return True, f"filled {filled:.8g} for ${cost:.2f} — now recorded"
-    return True, "never filled — nothing to record"
+        if executor.JOURNAL.drop(cid):             # booked by nobody else
+            if filled > 0:
+                _book_recovered(cid, e, filled, cost)
+            if gap:                                # booked; protection still owed
+                executor.JOURNAL.put(cid, {**e, "booked": True, "cover": cover})
+    did = (f"filled {filled:.8g} for ${cost:.2f} — now recorded" if filled > 0
+           else "never filled — nothing to record")
+    return (False, f"{did}; {gap}") if gap else (True, did)
+
+
+def _recover_legacy(cid: str, e: dict) -> tuple[bool, str]:
+    """An order the previous version left unsettled: it didn't record which
+    ledger the order was for, nor the stop a sell released, so only a buy
+    that never reached the exchange is settled automatically."""
+    order = executor.lookup_order(exchange, e["symbol"], cid)
+    if order is None and e.get("side") == "buy":
+        executor.JOURNAL.drop(cid)
+        return True, "left by the previous version; it never reached the exchange"
+    state = ("not on the exchange" if order is None
+             else f"{order.get('status')}, filled {order.get('filled')}")
+    return False, (f"left by the previous version ({state}). The bot can't tell which "
+                   f"records it belongs to or whether its stop-loss was put back: check "
+                   f"the position and its stop on {config.EXCHANGE_NAME}, fix the records "
+                   f"by hand if it filled, then /orders drop {cid}")
 
 
 def _recover_orders() -> tuple[list[str], list[str]]:
     """Every journal entry: (settled lines, unsettled lines). An unsettled
     entry is never deleted."""
+    migrate = getattr(executor.JOURNAL, "migrate", None)
+    if migrate and migrate():           # the previous version's unsettled orders
+        logger.warning("Moved the previous version's unsettled orders into the journal")
     done, unsettled = [], []
     for cid, e in executor.JOURNAL.all().items():
         what = f"{e.get('side')} {e.get('symbol')} order {cid}"
@@ -2970,6 +3026,8 @@ async def cmd_orders(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     lines = [f"• {cid}: {e.get('side')} {e.get('symbol')} "
              f"({time.strftime('%Y-%m-%d %H:%M', time.localtime(e.get('ts', 0)))})"
+             + (" — recorded, stop-loss still owed" if e.get("booked") else "")
+             + (" — from the previous version" if e.get("book") == "legacy" else "")
              for cid, e in entries.items()]
     await _say("Interrupted orders — /start looks each up and records it:\n" + "\n".join(lines)
                + f"\n\nIf one can't be settled, check it on {config.EXCHANGE_NAME} by its id; "
