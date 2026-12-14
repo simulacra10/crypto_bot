@@ -17,6 +17,9 @@ set -euo pipefail
 #   - Installs systemd service (auto-start, auto-restart on crash)
 #   - Installs logrotate config (keeps bot.log under control)
 #   - Prompts you to edit .env if it's still using placeholder values
+#   - Installs and configures PostgreSQL (deploy/setup_postgres.sh): the
+#     server, the bot's user with a random password saved to .env, and its
+#     database. Skipped if .env points to another database server.
 # ─────────────────────────────────────────────────────────────────────────────
 
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -73,7 +76,8 @@ if [ ! -f "$APP_DIR/.env" ]; then
     echo "  You MUST set these before starting:"
     echo "    ANTHROPIC_API_KEY, BINANCE_API_KEY, BINANCE_SECRET"
     echo "    TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID"
-    echo "    PG_PASSWORD (or DATABASE_URL), API_SECRET_KEY"
+    echo "    API_SECRET_KEY"
+    echo "  (PG_PASSWORD is filled in for you by the PostgreSQL step next)"
     echo ""
     read -p "  Press Enter after editing .env (or Ctrl+C to abort)..."
 else
@@ -84,12 +88,19 @@ else
     fi
 fi
 
+# ── 5b. PostgreSQL ─────────────────────────────────────────────────────────
+# Safe to re-run; never changes an existing user or database.
+if ! bash "$APP_DIR/deploy/setup_postgres.sh"; then
+    echo "  ⚠ PostgreSQL setup is incomplete — fix the above, then run:"
+    echo "    bash $APP_DIR/deploy/setup_postgres.sh"
+fi
+
 # ── 6. Install systemd service ─────────────────────────────────────────────
 echo "▸ Installing systemd service..."
 sudo tee /etc/systemd/system/${SERVICE_NAME}.service > /dev/null << UNIT
 [Unit]
 Description=Claude-Powered Multi-Coin Trading Bot
-After=network-online.target
+After=network-online.target postgresql.service
 Wants=network-online.target
 
 [Service]
@@ -181,11 +192,8 @@ echo "════════════════════════�
 echo "  ✅ Deployment complete!"
 echo "══════════════════════════════════════════"
 echo ""
-echo "  PostgreSQL setup (run once):"
-echo "    sudo apt install -y postgresql"
-echo "    sudo -u postgres psql -c \"CREATE USER crypto_bot WITH PASSWORD 'YOUR_PASSWORD';\""
-echo "    sudo -u postgres psql -c \"CREATE DATABASE crypto_bot OWNER crypto_bot;\""
-echo "    (the bot creates its tables on first start — postgres_schema.sql)"
+echo "  PostgreSQL: set up above (re-run any time: bash $APP_DIR/deploy/setup_postgres.sh)."
+echo "    The bot creates its tables on first start (postgres_schema.sql)."
 echo "  Moving from MySQL? Stop both services, then:"
 echo "    $APP_DIR/venv/bin/python $APP_DIR/migrate_mysql_to_postgres.py --check"
 echo "    $APP_DIR/venv/bin/python $APP_DIR/migrate_mysql_to_postgres.py"
@@ -200,8 +208,8 @@ echo "    journalctl -u crypto-bot -f           # Bot logs"
 echo "    tail -f $APP_DIR/logs/api.log         # API logs"
 echo ""
 echo "  First run checklist:"
-echo "    1. Create the PostgreSQL database (see above)"
-echo "    2. Set PG_PASSWORD (or DATABASE_URL) and API_SECRET_KEY in .env"
+echo "    1. Check the PostgreSQL step above ended with ✓ The bot can connect"
+echo "    2. Set API_SECRET_KEY in .env"
 echo "    3. Start with TESTNET=true first"
 echo "    4. Start both services: sudo systemctl start crypto-bot crypto-bot-api"
 echo "    5. Send /start in Telegram"
