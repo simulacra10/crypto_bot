@@ -90,11 +90,26 @@ def _clean(title: str) -> str:
 
 # ── RSS fetcher ──────────────────────────────────────────────────────────────
 
+RSS_CACHE_SECONDS = 600   # one cycle analyses several coins: fetch each feed once
+_rss_cache: dict[str, tuple[float, list]] = {}
+
+
 def _fetch_rss(label: str, url: str, cutoff: datetime) -> list[tuple[datetime, str, str]]:
     """
     Fetch one RSS feed. Returns list of (published_dt, source_label, title).
-    Never raises — returns [] on failure.
+    Never raises — returns [] on failure. Successful fetches are cached for
+    RSS_CACHE_SECONDS (filtered by `cutoff` on every call).
     """
+    hit = _rss_cache.get(url)
+    if hit and time.time() - hit[0] < RSS_CACHE_SECONDS:
+        return [it for it in hit[1] if it[0] >= cutoff]
+    items = _fetch_rss_uncached(label, url, cutoff - timedelta(hours=LOOKBACK_HOURS))
+    if items:
+        _rss_cache[url] = (time.time(), items)
+    return [it for it in items if it[0] >= cutoff]
+
+
+def _fetch_rss_uncached(label: str, url: str, cutoff: datetime) -> list[tuple[datetime, str, str]]:
     try:
         # feedparser can be slow; use requests with timeout then parse bytes
         resp = requests.get(url, timeout=REQUEST_TIMEOUT,
@@ -156,6 +171,46 @@ def _fetch_newsapi(category: str, query: str, cutoff: datetime) -> list[tuple[da
 
 
 # ── Public API ───────────────────────────────────────────────────────────────
+
+def _mentions(title: str, base: str, name: str) -> bool:
+    """Whole-word match on the coin's name or ticker ("SOL" must not match "SOLD")."""
+    terms = {name}
+    if len(base) >= 3:          # 1-2 letter tickers are too ambiguous to match
+        terms.add(base)
+    for t in terms:
+        flags = 0 if t == base else re.IGNORECASE   # ticker: case-sensitive
+        if re.search(rf"(?<![A-Za-z0-9]){re.escape(t)}(?![A-Za-z0-9])", title, flags):
+            return True
+    return False
+
+
+def get_coin_news(base: str, name: str) -> str:
+    """
+    Headlines about one coin, from the crypto feeds (cached) and NewsAPI when
+    a key is set. Returns a prompt section; says so explicitly when there are
+    none, so the model doesn't read general crypto news as coin news.
+    """
+    cutoff = _cutoff()
+    items: list[tuple[datetime, str, str]] = []
+    for label, url in RSS_FEEDS["crypto"]:
+        items.extend(i for i in _fetch_rss(label, url, cutoff) if _mentions(i[2], base, name))
+    if len(items) < 2 and config.NEWS_API_KEY:
+        items.extend(_fetch_newsapi(f"coin_{base}", f'"{name}" OR {base}', cutoff))
+    header = f"{base} ({name}) NEWS (last {LOOKBACK_HOURS}h):"
+    if not items:
+        return f"{header}\n  No {name}-specific headlines — the news below is general market news."
+    items.sort(key=lambda x: x[0], reverse=True)
+    seen: set[str] = set()
+    lines = []
+    for _, src, title in items:
+        if title[:40].lower() in seen:
+            continue
+        seen.add(title[:40].lower())
+        lines.append(f"  [{src}] {title}")
+        if len(lines) >= MAX_PER_CAT:
+            break
+    return header + "\n" + "\n".join(lines)
+
 
 def get_news_context() -> str:
     """

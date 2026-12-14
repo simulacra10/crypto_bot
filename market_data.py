@@ -294,8 +294,31 @@ def get_derivatives_data() -> dict:
     return result
 
 
+def held(bal: dict, asset: str) -> tuple[float, float]:
+    """
+    (total, free) amount of `asset` in a ccxt fetch_balance() result.
+
+    total = free + locked in open orders. The bot keeps a whole-position
+    STOP_LOSS_LIMIT resting on the exchange, and Binance locks the coins it
+    covers — so "free" is ~0 for a protected position. Reading only "free"
+    made protected holdings invisible: the portfolio total (and the circuit
+    breakers on it) dropped them, take-profit reset positions to flat, sells
+    found nothing to sell, and each buy's new stop covered only the new fill.
+    Use total to VALUE or SELL a holding (after cancelling our own stop),
+    free for what can be SPENT.
+    """
+    entry = bal.get(asset) or {}
+    free = float(entry.get("free") or 0.0)
+    total = entry.get("total")
+    if total is None:
+        total = free + float(entry.get("used") or 0.0)
+    return float(total), free
+
+
 def get_portfolio(exchange: ccxt.binance) -> dict:
+    """Spendable USDT + total BTC held (incl. coins locked by our stop).
+    For the portfolio VALUE use multi_asset.get_full_portfolio()["total_usd"]."""
     bal  = exchange.fetch_balance()
-    usdt = bal.get("USDT", {}).get("free", 0.0)
-    btc  = bal.get("BTC",  {}).get("free", 0.0)
+    _, usdt = held(bal, "USDT")
+    btc, _  = held(bal, "BTC")
     return {"usdt": round(usdt, 2), "btc": round(btc, 8)}

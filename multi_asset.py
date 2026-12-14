@@ -25,6 +25,12 @@ logger = logging.getLogger(__name__)
 BINANCE_FUTURES_BASE = "https://fapi.binance.com"
 
 
+def _px(x) -> float:
+    """Price-like value to 6 significant figures. round(x, 2) turned a $0.12
+    coin's bands, SMAs and ATR into identical 0.12s; BTC is unaffected."""
+    return float(f"{float(x):.6g}")
+
+
 def get_asset_snapshot(exchange: ccxt.binance, symbol: str) -> dict:
     """
     Build a market snapshot for any supported symbol.
@@ -75,28 +81,28 @@ def get_asset_snapshot(exchange: ccxt.binance, symbol: str) -> dict:
     snap = {
         "symbol": symbol,
         "base": asset_cfg.get("base", symbol.split("/")[0]),
-        "price": round(price, 2),
+        "price": _px(price),
         "change_24h_pct": round((price / close.iloc[-24] - 1) * 100, 2),
         "change_7d_pct": round((price / close.iloc[0] - 1) * 100, 2),
-        "volume_24h_btc": round(volume.iloc[-24:].sum(), 2),
+        "volume_24h_btc": round(float(volume.iloc[-24:].sum()), 2),   # in the BASE coin,
         "rsi": round(rsi.iloc[-1], 1),
-        "sma20": round(sma20.iloc[-1], 2),
-        "sma50": round(sma50.iloc[-1], 2),
-        "bb_upper": round(bb.bollinger_hband().iloc[-1], 2),
-        "bb_lower": round(bb.bollinger_lband().iloc[-1], 2),
+        "sma20": _px(sma20.iloc[-1]),
+        "sma50": _px(sma50.iloc[-1]),
+        "bb_upper": _px(bb.bollinger_hband().iloc[-1]),
+        "bb_lower": _px(bb.bollinger_lband().iloc[-1]),
         "vs_sma20_pct": round((price / sma20.iloc[-1] - 1) * 100, 2),
         "vs_sma50_pct": round((price / sma50.iloc[-1] - 1) * 100, 2),
-        "macd": round(macd_ind.macd().iloc[-1], 2),
-        "macd_signal": round(macd_ind.macd_signal().iloc[-1], 2),
-        "macd_histogram": round(macd_hist, 2),
+        "macd": _px(macd_ind.macd().iloc[-1]),
+        "macd_signal": _px(macd_ind.macd_signal().iloc[-1]),
+        "macd_histogram": _px(macd_hist),
         "macd_trend": macd_trend,
         "macd_momentum": macd_momentum,
         "stoch_rsi_k": round(stoch_rsi.stochrsi_k().iloc[-1], 1),
         "stoch_rsi_d": round(stoch_rsi.stochrsi_d().iloc[-1], 1),
-        "atr": round(atr.average_true_range().iloc[-1], 2),
+        "atr": _px(atr.average_true_range().iloc[-1]),
         "atr_pct": round(atr.average_true_range().iloc[-1] / price * 100, 2),
         "obv_slope": "rising" if obv.on_balance_volume().iloc[-1] > obv.on_balance_volume().iloc[-5] else "falling",
-        "vwap": round(vwap.volume_weighted_average_price().iloc[-1], 2),
+        "vwap": _px(vwap.volume_weighted_average_price().iloc[-1]),
         "vs_vwap_pct": round((price / vwap.volume_weighted_average_price().iloc[-1] - 1) * 100, 2),
         "ichimoku_signal": ichimoku_signal,
         "funding_rate": deriv["funding_rate"],
@@ -171,55 +177,104 @@ def get_asset_derivatives(futures_symbol: str) -> dict:
 
 
 def get_asset_portfolio(exchange: ccxt.binance, symbol: str) -> dict:
-    """Get portfolio holdings for a specific trading pair."""
+    """Holdings for one trading pair: total base held, spendable quote."""
     bal = exchange.fetch_balance()
     base = symbol.split("/")[0]
     quote = symbol.split("/")[1]
-    base_free = bal.get(base, {}).get("free", 0.0)
-    quote_free = bal.get(quote, {}).get("free", 0.0)
+    base_total, _ = market_data.held(bal, base)
+    _, quote_free = market_data.held(bal, quote)
     return {
         "base": base,
         "quote": quote,
-        "base_amount": round(base_free, 8),
+        "base_amount": round(base_total, 8),
         "quote_amount": round(quote_free, 2),
     }
 
 
+def _held_assets(bal: dict) -> list[str]:
+    """Every asset with a non-zero total balance, except the USDT quote."""
+    totals = bal.get("total")
+    if not isinstance(totals, dict):   # not a ccxt-shaped balance: scan entries
+        totals = {k: (v or {}).get("total") or ((v or {}).get("free", 0) + (v or {}).get("used", 0))
+                  for k, v in bal.items()
+                  if isinstance(v, dict) and k not in ("info", "free", "used", "total")}
+    return [a for a, amt in totals.items() if a != "USDT" and float(amt or 0) > 0]
+
+
+def _prices(exchange: ccxt.binance, symbols: list[str]) -> dict[str, float]:
+    """Last prices for `symbols`: one batched call, per-symbol fallback."""
+    markets = getattr(exchange, "markets", None)
+    if isinstance(markets, dict) and markets:
+        # Skip coins with no /USDT pair (e.g. testnet faucet assets): an
+        # unknown symbol would fail the batched call every cycle.
+        unlisted = [s for s in symbols if s not in markets]
+        if unlisted:
+            logger.debug("No USDT market for %s — valued at $0", ", ".join(unlisted))
+        symbols = [s for s in symbols if s in markets]
+    if not symbols:
+        return {}
+    try:
+        tickers = exchange.fetch_tickers(symbols)
+        return {s: float(t.get("last") or 0) for s, t in tickers.items()}
+    except Exception as exc:
+        logger.debug("Batched tickers failed (%s) — fetching one by one", exc)
+    out = {}
+    for sym in symbols:
+        try:
+            out[sym] = float(exchange.fetch_ticker(sym).get("last") or 0)
+        except Exception as exc:
+            logger.warning("No price for %s — valued at $0: %s", sym, exc)
+    return out
+
+
 def get_full_portfolio(exchange: ccxt.binance) -> dict:
     """
-    Get complete portfolio state across all assets.
-    Returns USDT balance + all crypto holdings with USD values.
+    Complete portfolio state across EVERY asset held, not just config.SYMBOLS.
+
+    - usdt:        SPENDABLE USDT (free) — what a buy can use
+    - usdt_total:  all USDT held, incl. any locked in open orders
+    - holdings[b]: amount = TOTAL held (incl. coins locked by our stop-loss),
+                   free = unlocked part, usd_value = amount * price;
+                   every configured coin appears (0 if not held), plus any
+                   other coin with a balance
+    - total_usd:   usdt_total + every holding's usd_value — the portfolio
+                   VALUE the circuit breakers, baseline and caps must use
+
+    A coin dropped from SYMBOLS while still held used to vanish from the
+    total, blinding the circuit breakers to it. Coins with no /USDT price
+    are listed with priced=False and valued at $0 (logged).
     """
     bal = exchange.fetch_balance()
-    usdt = bal.get("USDT", {}).get("free", 0.0)
+    usdt_total, usdt = market_data.held(bal, "USDT")
+
+    bases = [s.split("/")[0] for s in config.SYMBOLS]
+    bases += [a for a in _held_assets(bal) if a not in bases]
+    amounts = {b: market_data.held(bal, b) for b in bases}
+    prices = _prices(exchange, [f"{b}/USDT" for b in bases if amounts[b][0] > 0])
 
     holdings = {}
     total_crypto_usd = 0.0
+    for base in bases:
+        amount, free = amounts[base]
+        if amount <= 0:
+            holdings[base] = {"amount": 0, "free": 0, "price": 0, "usd_value": 0,
+                              "priced": True}
+            continue
+        price = prices.get(f"{base}/USDT", 0.0)
+        usd_val = amount * price
+        holdings[base] = {
+            "amount": round(amount, 8),
+            "free": round(free, 8),
+            "price": round(price, 8),   # sub-cent coins must not round to $0
+            "usd_value": round(usd_val, 2),
+            "priced": price > 0,
+        }
+        total_crypto_usd += usd_val
 
-    for symbol in config.SYMBOLS:
-        base = symbol.split("/")[0]
-        amount = bal.get(base, {}).get("free", 0.0)
-        if amount > 0:
-            try:
-                ticker = exchange.fetch_ticker(symbol)
-                price = ticker.get("last", 0)
-                usd_val = amount * price
-            except Exception:
-                price = 0
-                usd_val = 0
-
-            holdings[base] = {
-                "amount": round(amount, 8),
-                "price": round(price, 2),
-                "usd_value": round(usd_val, 2),
-            }
-            total_crypto_usd += usd_val
-        else:
-            holdings[base] = {"amount": 0, "price": 0, "usd_value": 0}
-
-    total = usdt + total_crypto_usd
+    total = usdt_total + total_crypto_usd
     return {
         "usdt": round(usdt, 2),
+        "usdt_total": round(usdt_total, 2),
         "holdings": holdings,
         "total_crypto_usd": round(total_crypto_usd, 2),
         "total_usd": round(total, 2),

@@ -1,19 +1,20 @@
 """
 Performance analytics engine — tracks and reports trading metrics.
 
-Computes from MySQL trade history and portfolio snapshots:
+Computes from the database's trade history and portfolio snapshots:
   - PnL (realized + unrealized)
   - Win rate, profit factor, expectancy
   - Sharpe ratio, Sortino ratio
   - Max drawdown (peak-to-trough)
   - Streak tracking (consecutive wins/losses)
-  - Per-asset breakdown (BTC vs ETH)
+  - Per-coin breakdown (trades, win rate, net decision P&L)
   - Rolling performance (7d, 30d, all-time)
 
 Exposed via Telegram commands and injected into weekly review context.
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
 from datetime import datetime, timedelta, timezone
@@ -25,13 +26,18 @@ import trade_pnl
 logger = logging.getLogger(__name__)
 
 
+ALL_TIME_LIMIT = 20_000   # executed buys/sells read for all-time stats
+
+
 def _get_all_trades(days: int | None = None) -> list[dict]:
-    """Fetch trades, optionally limited to last N days."""
+    """Fetch trades, optionally limited to last N days. All-time reads only
+    executed buys/sells: the holds each analysed coin logs every cycle would
+    otherwise fill the window (it was the last 500 rows, holds included)."""
     if days:
         start = datetime.now(timezone.utc) - timedelta(days=days)
         end = datetime.now(timezone.utc)
         return db.get_trades_in_period(start, end)
-    return db.get_recent_trades(500)
+    return db.get_recent_trades(ALL_TIME_LIMIT, actionable=True)
 
 
 def _get_snapshots(days: int | None = None) -> list[dict]:
@@ -211,7 +217,8 @@ def compute_metrics(days: int | None = None) -> dict:
     return {
         "period_days": days or total_days,
         "total_trades": len(actionable),
-        "holds": len([t for t in trades if t["action"] == "hold"]),
+        "holds": (len([t for t in trades if t["action"] == "hold"]) if days
+                  else _count_holds()),
         "evaluated": evaluated,
         "wins": len(win_pnls),
         "losses": len(loss_pnls),
@@ -233,6 +240,13 @@ def compute_metrics(days: int | None = None) -> dict:
         "per_asset": per_asset,
         "btc_benchmark_pct": btc_benchmark_pct,
     }
+
+
+def _count_holds() -> int:
+    try:
+        return db.count_holds()
+    except Exception:
+        return 0
 
 
 def _compute_daily_returns(snapshots: list[dict]) -> list[float]:
@@ -311,34 +325,84 @@ def _compute_streaks(trades: list[dict]) -> tuple[str, int, int]:
     return streak_str, max_win, max_loss
 
 
+def _trade_base(t: dict) -> str:
+    """The coin a trade row was for (rows from before multi-asset are BTC)."""
+    market = t.get("market") or {}
+    if isinstance(market, str):
+        try:
+            market = json.loads(market)
+        except ValueError:
+            market = {}
+    symbol = market.get("symbol") or "BTC/USDT"
+    return symbol.split("/")[0] if "/" in symbol else "BTC"
+
+
 def _per_asset_breakdown(trades: list[dict]) -> dict:
-    """Group trade stats by asset (BTC, ETH)."""
-    by_asset = defaultdict(lambda: {"trades": 0, "wins": 0, "losses": 0, "volume_usd": 0})
+    """
+    Stats per coin, busiest first. wins/losses/pnl use each trade's NET
+    decision P&L at the outcome horizon (trade_pnl), as the totals do;
+    pnl_usd is that P&L in dollars, expectancy_usd its average per
+    evaluated trade.
+    """
+    by_asset = defaultdict(lambda: {"trades": 0, "wins": 0, "losses": 0,
+                                    "volume_usd": 0.0, "pnl_usd": 0.0})
 
     for t in trades:
-        market = t.get("market") or {}
-        symbol = market.get("symbol", "BTC/USDT")
-        base = symbol.split("/")[0] if "/" in symbol else "BTC"
-
-        by_asset[base]["trades"] += 1
-        by_asset[base]["volume_usd"] += t.get("amount_usd", 0)
+        a = by_asset[_trade_base(t)]
+        a["trades"] += 1
+        a["volume_usd"] += float(t.get("amount_usd") or 0)
         pnl = trade_pnl.decision_pnl_pct(t["action"], t.get("price"), t.get("price_after_4h"))
-        if pnl is not None and pnl > 0:
-            by_asset[base]["wins"] += 1
-        elif pnl is not None and pnl < 0:
-            by_asset[base]["losses"] += 1
+        if pnl is None:
+            continue
+        a["pnl_usd"] += float(t.get("amount_usd") or 0) * pnl / 100.0
+        if pnl > 0:
+            a["wins"] += 1
+        elif pnl < 0:
+            a["losses"] += 1
 
     result = {}
-    for asset, stats in by_asset.items():
+    for asset, stats in sorted(by_asset.items(), key=lambda kv: -kv[1]["trades"]):
         evaluated = stats["wins"] + stats["losses"]
         result[asset] = {
             "trades": stats["trades"],
+            "evaluated": evaluated,
             "wins": stats["wins"],
             "losses": stats["losses"],
             "win_rate": round(stats["wins"] / evaluated, 3) if evaluated > 0 else 0,
             "volume_usd": round(stats["volume_usd"], 2),
+            "pnl_usd": round(stats["pnl_usd"], 2),
+            "expectancy_usd": round(stats["pnl_usd"] / evaluated, 3) if evaluated else 0,
         }
     return result
+
+
+def alt_summary(anchors: list[str] | None = None) -> dict:
+    """
+    How the coins beyond the anchors (config.SYMBOLS) are doing, all-time:
+    {"evaluated": n, "trades": n, "pnl_usd": x, "win_rate": r, "per_asset": {...}}.
+    Drives the "review after ~30 alt trades" checkpoint.
+    """
+    import config
+    anchor_bases = {s.split("/")[0] for s in (anchors or config.SYMBOLS)}
+    per = {b: v for b, v in _per_asset_breakdown(_get_all_trades()).items()
+           if b not in anchor_bases}
+    evaluated = sum(v["evaluated"] for v in per.values())
+    wins = sum(v["wins"] for v in per.values())
+    return {"evaluated": evaluated,
+            "trades": sum(v["trades"] for v in per.values()),
+            "pnl_usd": round(sum(v["pnl_usd"] for v in per.values()), 2),
+            "win_rate": round(wins / evaluated, 3) if evaluated else 0,
+            "per_asset": per}
+
+
+def format_per_asset(per_asset: dict) -> list[str]:
+    """One line per coin, for Telegram."""
+    return [
+        f"  {asset}: {st['trades']} trades ({st['evaluated']} evaluated), "
+        f"{st['win_rate']:.0%} WR, net ${st['pnl_usd']:+.2f} "
+        f"(${st['expectancy_usd']:+.2f}/trade), ${st['volume_usd']:.2f} vol"
+        for asset, st in per_asset.items()
+    ]
 
 
 # ── Formatted reports ───────────────────────────────────────────────────────
@@ -371,13 +435,8 @@ def format_report(days: int | None = None) -> str:
 
     if m["per_asset"]:
         lines.append("")
-        lines.append("*Per Asset:*")
-        for asset, stats in m["per_asset"].items():
-            lines.append(
-                f"  {asset}: {stats['trades']} trades, "
-                f"{stats['win_rate']:.0%} WR, "
-                f"${stats['volume_usd']:.2f} vol"
-            )
+        lines.append("*Per Coin:*")
+        lines += format_per_asset(m["per_asset"])
 
     return "\n".join(lines)
 

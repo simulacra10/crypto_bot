@@ -1,4 +1,5 @@
 import os
+from urllib.parse import quote
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -9,8 +10,25 @@ BINANCE_API_KEY   = os.getenv("BINANCE_API_KEY", "")
 BINANCE_SECRET    = os.getenv("BINANCE_SECRET", "")
 TELEGRAM_TOKEN    = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID  = os.getenv("TELEGRAM_CHAT_ID", "")
+# Who may press approval buttons / run commands. Empty → only the owner of a
+# PRIVATE chat (whose user id equals TELEGRAM_CHAT_ID). Required if
+# TELEGRAM_CHAT_ID is a group, otherwise every group member is refused.
+TELEGRAM_ALLOWED_USER_IDS = {
+    u.strip() for u in os.getenv("TELEGRAM_ALLOWED_USER_IDS", "").split(",") if u.strip()
+}
 
-# MySQL (local on VPS — replaces Supabase)
+# PostgreSQL. DATABASE_URL wins; otherwise it's built from the PG_* parts.
+PG_HOST     = os.getenv("PG_HOST", "127.0.0.1")
+PG_PORT     = int(os.getenv("PG_PORT", "5432"))
+PG_USER     = os.getenv("PG_USER", "crypto_bot")
+PG_PASSWORD = os.getenv("PG_PASSWORD", "")
+PG_DATABASE = os.getenv("PG_DATABASE", "crypto_bot")
+DATABASE_URL = os.getenv("DATABASE_URL") or (
+    f"postgresql://{quote(PG_USER, safe='')}:{quote(PG_PASSWORD, safe='')}"
+    f"@{PG_HOST}:{PG_PORT}/{PG_DATABASE}"
+)
+
+# The old MySQL database — read only by migrate_mysql_to_postgres.py
 MYSQL_HOST     = os.getenv("MYSQL_HOST", "127.0.0.1")
 MYSQL_PORT     = int(os.getenv("MYSQL_PORT", "3306"))
 MYSQL_USER     = os.getenv("MYSQL_USER", "crypto_bot")
@@ -35,8 +53,36 @@ LUNARCRUSH_API_KEY = os.getenv("LUNARCRUSH_API_KEY", "")
 TESTNET = os.getenv("TESTNET", "true").lower() == "true"
 SYMBOL  = "BTC/USDT"
 
-# Multi-asset trading — ETH alongside BTC
+# Anchors: analysed EVERY cycle, whatever their rank (BTC drives the market
+# context, the ML model and the grid). Other universe coins are picked per
+# cycle by coin_selection.py.
 SYMBOLS = ["BTC/USDT", "ETH/USDT"]
+
+# The coins the bot may trade ON ITS OWN (universe.py validates them against
+# Binance at startup and drops any that fail). Each uses its ASSET_CONFIG
+# entry, else DEFAULT_ASSET_LIMITS (the alt tier: $6–8 a trade, ≤15% of the
+# portfolio). Universe coins can't be spec-traded — the sleeve and the core
+# strategy would cancel each other's stops. Stablecoins, wrapped and
+# leveraged tokens never belong here.
+UNIVERSE = [
+    "BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "BNB/USDT",
+    "DOGE/USDT", "ADA/USDT", "AVAX/USDT", "LINK/USDT", "TON/USDT",
+]
+UNIVERSE_MIN_QUOTE_VOLUME_USD = 20_000_000   # Binance 24h volume; skipped on testnet
+
+# Per-cycle selection (coin_selection.py): each cycle analyses the anchors
+# (SYMBOLS), every open position, and the top CYCLE_TOP_N universe coins by
+# momentum — strongest first. Each analysed coin costs 3 Claude calls.
+CYCLE_TOP_N        = 3
+MAX_OPEN_POSITIONS = 4      # coins the bot may hold at once; a buy that would
+                            # open a 5th is refused (spec positions don't count)
+POSITION_DUST_USD  = 1.0    # a tracked position worth less is treated as closed
+
+# Live approval waits up to 5 minutes. If the price has moved more than this
+# since the analysis by the time you approve, the trade is not placed.
+APPROVAL_MAX_DRIFT_PCT = 0.02
+ALT_REVIEW_TRADES  = 30     # evaluated trades beyond the anchors → one-time
+                            # review reminder before widening the universe
 ASSET_CONFIG = {
     "BTC/USDT": {
         "base": "BTC",
@@ -58,8 +104,27 @@ ASSET_CONFIG = {
     },
 }
 
+# Full names for prompts and news filtering (a headline says "Solana", not
+# "SOL"). A coin missing here is still traded; its ticker stands in.
+COIN_NAMES = {
+    "BTC": "Bitcoin", "ETH": "Ethereum", "SOL": "Solana", "XRP": "XRP",
+    "BNB": "BNB", "DOGE": "Dogecoin", "ADA": "Cardano", "AVAX": "Avalanche",
+    "LINK": "Chainlink", "TON": "Toncoin", "TRX": "Tron", "DOT": "Polkadot",
+    "LTC": "Litecoin", "BCH": "Bitcoin Cash", "NEAR": "NEAR Protocol",
+    "SUI": "Sui", "APT": "Aptos", "UNI": "Uniswap", "ATOM": "Cosmos",
+}
+
+
+def coin_name(base: str) -> str:
+    return COIN_NAMES.get(base.upper(), base.upper())
+
+
 # Trading safety limits — code enforces these, Claude just suggests
 BASE_TRADE_USD     = 5.0    # Claude's default suggestion
+# Once at least this many trades have an evaluated outcome, a Kelly fraction
+# of 0 (no measurable edge) means "don't buy" instead of falling back to the
+# base size. Below it the stats are defaults/noise, so the base size is used.
+KELLY_NO_EDGE_MIN_TRADES = 20
 # Binance's real minNotional filter is $5.00 on both BTC/USDT and ETH/USDT
 # (verified against exchange.markets 2026-07-23). MIN_TRADE_USD must clear
 # that with headroom, or risk-managed sizing (Kelly/ATR/confidence, or a
@@ -83,12 +148,55 @@ MAX_BTC_ALLOC_PCT  = 0.60   # Stop buying if BTC > 60% of portfolio
 MAX_TOTAL_CRYPTO_PCT = 0.80 # Max total crypto allocation (BTC+ETH) = 80%
 STOP_LOSS_PCT      = 0.09   # Pause bot if total portfolio drops 9%
 
+# Limits for a coin with no ASSET_CONFIG entry (a held coin dropped from
+# SYMBOLS, or a future allowlist alt) — deliberately small.
+DEFAULT_ASSET_LIMITS = {
+    "base_trade_usd": 5.0,
+    "min_trade_usd": 6.0,
+    "max_trade_usd": 8.0,
+    "max_alloc_pct": 0.15,
+}
+
+
+def asset_limits(symbol: str | None) -> dict:
+    """
+    Effective per-coin trade limits: the coin's ASSET_CONFIG entry over
+    DEFAULT_ASSET_LIMITS, with any /risk overrides, kept inside MIN_TRADE_USD
+    and the current global max trade.
+    Sizing, the executor and the cycle all read limits through this, so a
+    coin's max_trade_usd / max_alloc_pct are ENFORCED — they used to clamp
+    only the advisory trade_usd while orders were sized from global limits.
+    """
+    import risk_settings   # lazy: risk_settings imports config
+
+    symbol = symbol or SYMBOL
+    lim = {**DEFAULT_ASSET_LIMITS, **ASSET_CONFIG.get(symbol, {})}
+    lim["base"] = lim.get("base") or symbol.split("/")[0]
+    # /risk overrides (per coin), already clamped to their allowed ranges
+    lim["max_trade_usd"] = risk_settings.coin_value(lim["base"], "max_trade", lim["max_trade_usd"])
+    lim["max_alloc_pct"] = risk_settings.coin_value(lim["base"], "max_alloc", lim["max_alloc_pct"])
+    max_trade = risk_settings.get("max_trade")
+    lim["min_trade_usd"] = max(MIN_TRADE_USD, lim["min_trade_usd"])
+    lim["max_trade_usd"] = max(lim["min_trade_usd"], min(max_trade, lim["max_trade_usd"]))
+    return lim
+
 # Alpha-sleeve sizing: a validated ML gate (91.9% OOS win rate across 8
 # disjoint windows — see ROADMAP.md Phase 0 exit) earns a larger clip than
 # agent-led trades. Quarter-Kelly at the measured edge supports far more
 # than 3x; the ramp stays conservative until the 300-trade bar (G3).
 GATE_TRADE_MULT    = 3.0   # multiplier on risk-managed size when a gate fires
 MAX_GATE_TRADE_USD = 45.0  # absolute ceiling for gate trades
+
+# Grid/DCA limit orders (grid_dca.py) — OFF by default. Unsafe as built:
+# levels are $2.50–$3 (below Binance's $5 min notional, so they're rejected);
+# they bypass Telegram approval and the execution-health monitor; the order
+# list lives only in memory (orphaned on restart); every stop re-placement
+# cancels ALL open orders on the symbol, grid included; and resting grid
+# sells compete with the whole-position stop for the same balance.
+# Testnet only: its orders are placed without your approval, so GRID_ENABLED
+# is ignored in live mode (logged at startup).
+GRID_REQUESTED = os.getenv("GRID_ENABLED", "false").lower() == "true"
+GRID_ENABLED = GRID_REQUESTED and TESTNET
 
 # Circuit breaker thresholds (Phase-1 risk improvements)
 DAILY_LOSS_HALT_PCT   = 0.03  # Pause for the day if portfolio drops 3% intraday
@@ -97,6 +205,45 @@ DRAWDOWN_REDUCE_PCT   = 0.10  # Halve position sizing at 10% drawdown from sessi
 DRAWDOWN_HALT_PCT     = 0.20  # Full halt at 20% drawdown from session peak
 CONSECUTIVE_LOSS_HALT = 5     # Pause after 5 consecutive losing trades
 CYCLE_FAILURE_HALT    = 3     # Halt after 3 consecutive failed analysis cycles
+
+# Hard ceilings for /risk (risk_settings.py). Telegram can move a setting
+# anywhere up to its ceiling; going higher is a deliberate code change here.
+# The circuit breakers have no entry: from chat they can only be TIGHTENED
+# (their ceiling is the value configured above).
+RISK_CEILINGS = {
+    "max_trade_usd":      30.0,   # any single trade
+    "max_gate_trade_usd": 45.0,   # ML-gate trade
+    "max_crypto_pct":     0.90,   # total crypto allocation
+    "coin_max_alloc_pct": 0.60,   # any one coin's share of the portfolio
+    "spec_budget_pct":    0.25,   # spec sleeve, as a share of the core portfolio
+}
+
+# ── Speculative sleeve (/spec, spec_sleeve.py) ────────────────────────────
+# A ring-fenced budget for trades YOU choose (risky / unlisted coins). Off
+# until you set one: /risk spec_budget $20   or   /risk spec_budget 10%
+SPEC_DEFAULT_STOP_PCT     = 0.25        # exit when /spec names none ("nostop" to skip)
+SPEC_STOP_LIMIT_GAP       = 0.03        # STOP_LOSS_LIMIT fallback: limit 3% under trigger
+SPEC_MIN_QUOTE_VOLUME_USD = 1_000_000   # thinner 24h volume → warning in the prompt
+# Bot-suggested spec trades (spec_suggest.py) — never executed without you.
+SPEC_SUGGEST_MAX_PER_DAY      = 2       # suggestions sent per calendar day
+SPEC_SUGGEST_COOLDOWN_DAYS    = 7       # after you dismiss a coin
+SPEC_SUGGEST_MIN_SCORE        = 70      # Claude research score (verdict must be "buy")
+SPEC_SUGGEST_MIN_VOLUME_USD   = 1_000_000   # Binance 24h volume — HARD filter here
+SPEC_SUGGEST_MIN_AGE_DAYS     = 14      # days of trading history on Binance
+SPEC_SUGGEST_PRICE_MATCH_PCT  = 0.05    # CoinGecko vs Binance price (ticker collisions)
+SPEC_SUGGEST_BUDGET_SHARE     = 0.40    # proposed size: this share of the budget…
+SPEC_SUGGEST_TP_PCT           = 0.50    # …with this take-profit (stop: SPEC_DEFAULT_STOP_PCT)
+SPEC_SUGGEST_TTL_HOURS        = 12      # buttons stay live this long
+SPEC_SUGGEST_MAX_DRIFT_PCT    = 0.10    # refuse if price moved more since the suggestion
+SPEC_SUGGEST_MAX_RESEARCH     = 3       # Claude research calls per daily scan
+
+# Never spec-tradeable: stablecoins / fiat / wrapped tokens (no upside, or a
+# duplicate of a core coin). Leveraged tokens (…UP/DOWN/BULL/BEAR) are
+# refused by pattern in spec_sleeve.py.
+SPEC_EXCLUDED_BASES = {
+    "USDT", "USDC", "FDUSD", "TUSD", "DAI", "USDP", "BUSD", "USDE", "PYUSD",
+    "EUR", "GBP", "TRY", "BRL", "AUD", "WBTC", "WBETH", "BETH", "BNSOL",
+}
 
 # Bot behaviour
 ANALYSIS_INTERVAL_HOURS = 4   # Run Claude analysis every 4 hours

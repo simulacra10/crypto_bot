@@ -9,7 +9,7 @@ can share with their clients. Each report includes:
   - Sector/narrative rotation data
   - AI-generated market outlook and recommendations
 
-Reports are stored in MySQL and viewable on the dashboard.
+Reports are stored in the database and viewable on the dashboard.
 """
 from __future__ import annotations
 
@@ -110,11 +110,11 @@ def _gather_report_data(days: int = 7) -> dict:
 def generate_report(days: int = 7, report_type: str = "weekly") -> dict:
     """
     Generate a complete market report using Claude Opus.
-    Returns the report dict and stores it in MySQL.
+    Returns the report dict and stores it in the database.
     """
     data = _gather_report_data(days)
     metrics = data["metrics"]
-    # Ensure all metric values are float (MySQL returns Decimal)
+    # Ensure all metric values are float (the database returns Decimal)
     for k, v in metrics.items():
         if hasattr(v, '__float__') and not isinstance(v, (int, float, str)):
             metrics[k] = float(v)
@@ -208,7 +208,7 @@ Do not use markdown. Use plain text with section headers in CAPS."""
     # Extract executive summary (first paragraph after header)
     summary = report_text[:500].split("\n\n")[0] if report_text else ""
 
-    # Store in MySQL
+    # Store in the database
     report_id = db._execute(
         """INSERT INTO market_reports
            (report_type, period_start, period_end, title, summary,
@@ -228,6 +228,7 @@ Do not use markdown. Use plain text with section headers in CAPS."""
                         "sharpe": metrics["sharpe_ratio"], "max_dd": metrics["max_drawdown_pct"]}),
             _json(data.get("fear_greed_7d", [])),
         ),
+        fetch="id",
     )
 
     logger.info("Market report generated: %s (#%s)", report_type, report_id)
@@ -244,7 +245,7 @@ Do not use markdown. Use plain text with section headers in CAPS."""
 
 
 def get_latest_reports(limit: int = 10) -> list[dict]:
-    """Get recent reports from MySQL."""
+    """Get recent reports from the database."""
     rows = db._execute(
         "SELECT * FROM market_reports ORDER BY created_at DESC LIMIT %s",
         (limit,),

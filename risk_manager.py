@@ -35,6 +35,7 @@ class TradeRisk:
     kelly_fraction: float
     atr_multiplier: float
     position_rationale: str
+    no_edge: bool = False   # True → the live record shows no edge: don't buy
 
 
 # ── Trade History Statistics ─────────────────────────────────────────────────
@@ -52,7 +53,7 @@ def _get_trade_stats() -> dict:
     Now it uses each trade's NET directional P&L % (trade_pnl), so the
     inputs are genuine percentages and Kelly reflects the actual edge.
     """
-    trades = db.get_recent_trades(50)
+    trades = db.get_recent_trades(50, actionable=True)
     default = {"win_rate": 0.5, "avg_win_pct": 1.5, "avg_loss_pct": 1.5,
                "total_trades": 0, "wins": 0, "losses": 0}
     if not trades:
@@ -123,7 +124,7 @@ def kelly_fraction(win_rate: float, avg_win: float, avg_loss: float,
 
 def _get_consecutive_losses() -> int:
     """Count trailing consecutive 'wrong' outcomes from recent evaluated trades."""
-    trades = db.get_recent_trades(10)
+    trades = db.get_recent_trades(10, actionable=True)
     count = 0
     for t in trades:
         outcome = t.get("outcome")
@@ -253,7 +254,8 @@ def assess_trade(action: str, confidence: float, snapshot: dict,
     price = snapshot["price"]
     atr = snapshot.get("atr", price * 0.015)  # fallback 1.5% if missing
     atr_pct = snapshot.get("atr_pct", 1.5)
-    total_usd = portfolio["usdt"] + portfolio["btc"] * price
+    # Kelly sizes against the WHOLE portfolio when the caller provides it
+    total_usd = portfolio.get("total_usd") or (portfolio["usdt"] + portfolio["btc"] * price)
 
     if action == "hold":
         return TradeRisk(
@@ -303,8 +305,20 @@ def assess_trade(action: str, confidence: float, snapshot: dict,
 
     sized_usd *= rl_scale
 
-    # 7. Clamp to config limits
-    final_usd = max(config.MIN_TRADE_USD, min(config.MAX_TRADE_USD, sized_usd))
+    # 7. Clamp to this coin's limits (config.asset_limits)
+    limits = config.asset_limits(snapshot.get("symbol"))
+    final_usd = max(limits["min_trade_usd"], min(limits["max_trade_usd"], sized_usd))
+
+    # 7b. No edge → no buy. Kelly ≤ 0 used to fall back to BASE_TRADE_USD and
+    # then the MIN_TRADE_USD floor, so even a losing record kept placing
+    # minimum-size buys. Count only EVALUATED trades (wins + losses):
+    # stats["total_trades"] also counts unevaluated rows when none have an
+    # outcome yet. Sells are trims of an existing long, so they're not blocked.
+    evaluated = stats.get("wins", 0) + stats.get("losses", 0)
+    no_edge = (action == "buy" and kf <= 0
+               and evaluated >= config.KELLY_NO_EDGE_MIN_TRADES)
+    if no_edge:
+        final_usd = 0.0
 
     # 8. Regime-aware stops
     consec_losses = consecutive_losses if consecutive_losses is not None else _get_consecutive_losses()
@@ -335,4 +349,5 @@ def assess_trade(action: str, confidence: float, snapshot: dict,
         kelly_fraction=round(kf, 4),
         atr_multiplier=round(atr_scale, 2),
         position_rationale=" | ".join(rationale_parts),
+        no_edge=no_edge,
     )

@@ -38,7 +38,7 @@ class FakeExchange:
         return f"{math.floor(qty * 1e4) / 1e4:.4f}"  # ccxt truncates to the step
 
     def fetch_open_orders(self, symbol):
-        return [{"id": "resting-stop"}]  # the position's stop-loss
+        return [{"id": "resting-stop", "clientOrderId": "cbot-sl-1"}]  # the position's stop-loss
 
     def cancel_order(self, order_id, symbol):
         self.cancelled.append(order_id)

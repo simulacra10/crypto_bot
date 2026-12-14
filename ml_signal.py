@@ -39,6 +39,12 @@ MODEL_PATH = MODEL_DIR / "btc_ensemble_v2.joblib"
 META_PATH = MODEL_DIR / "model_meta_v2.joblib"
 DRIFT_PATH = MODEL_DIR / "drift_log.joblib"
 
+# The ONE market the model was trained on (features + labels are BTC/USDT).
+# Its probabilities and gates say nothing about any other asset: the ETH
+# cycle used to receive BTC's prediction, so a BTC gate sized ETH buys at 3x
+# and raised "ETH BUY gate" alerts. Any other symbol gets "no ML".
+MODEL_SYMBOL = "BTC/USDT"
+
 LOOKAHEAD_HOURS = 4
 PROFIT_TARGET_PCT = 1.5
 STOP_LOSS_PCT = 1.5
@@ -974,7 +980,12 @@ def _load_model(model_path=None, meta_path=None):
         return None, None
 
 
-def predict(exchange) -> dict:
+def has_model_for(symbol: str | None) -> bool:
+    """True only for the market the model was trained on."""
+    return (symbol or MODEL_SYMBOL) == MODEL_SYMBOL
+
+
+def predict(exchange, symbol: str = MODEL_SYMBOL) -> dict:
     result = {
         "ml_probability_up": None,
         "ml_probability_sell": None,
@@ -988,6 +999,9 @@ def predict(exchange) -> dict:
         "ml_explanation": None,    # human-readable explanation string
     }
 
+    if not has_model_for(symbol):
+        return result   # no model for this asset — never borrow BTC's signal
+
     ensemble, meta = _load_model()
     if ensemble is None:
         return result
@@ -997,17 +1011,17 @@ def predict(exchange) -> dict:
         # (see _market_data_exchange). `exchange` stays the trading venue.
         data_ex = _market_data_exchange()
         df_1h = pd.DataFrame(
-            data_ex.fetch_ohlcv("BTC/USDT", "1h", limit=200),
+            data_ex.fetch_ohlcv(MODEL_SYMBOL, "1h", limit=200),
             columns=["ts", "open", "high", "low", "close", "volume"],
         )
         time.sleep(0.5)
         df_4h = pd.DataFrame(
-            data_ex.fetch_ohlcv("BTC/USDT", "4h", limit=100),
+            data_ex.fetch_ohlcv(MODEL_SYMBOL, "4h", limit=100),
             columns=["ts", "open", "high", "low", "close", "volume"],
         )
         time.sleep(0.5)
         df_1d = pd.DataFrame(
-            data_ex.fetch_ohlcv("BTC/USDT", "1d", limit=60),
+            data_ex.fetch_ohlcv(MODEL_SYMBOL, "1d", limit=60),
             columns=["ts", "open", "high", "low", "close", "volume"],
         )
 
@@ -1231,8 +1245,11 @@ def should_retrain() -> bool:
     return days_old >= RETRAIN_INTERVAL_DAYS
 
 
-def get_ml_context(exchange) -> str:
-    data = predict(exchange)
+def get_ml_context(exchange, symbol: str = MODEL_SYMBOL, data: dict | None = None) -> str:
+    """Prompt text for the decision agent. Pass `data` (a predict() result
+    for the same symbol) to avoid fetching and predicting a second time."""
+    if data is None:
+        data = predict(exchange, symbol)
 
     if not data["ml_available"]:
         return ""

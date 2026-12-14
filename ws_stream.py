@@ -39,18 +39,24 @@ PRICE_HISTORY_MAXLEN = 600      # 10 min of per-second prices
 SPOT_WS = "wss://stream.binance.com:9443/stream"
 FUTURES_WS = "wss://fstream.binance.com/stream"
 
-SPOT_STREAMS = [
-    "btcusdt@kline_1m",
-    "btcusdt@aggTrade",
-    "btcusdt@miniTicker",
-    "ethusdt@kline_1m",
-    "ethusdt@aggTrade",
-    "ethusdt@miniTicker",
-]
-FUTURES_STREAMS = [
-    "btcusdt@forceOrder",
-    "ethusdt@forceOrder",
-]
+DEFAULT_SYMBOLS = ["btcusdt", "ethusdt"]
+
+
+def spot_streams(symbols: list[str]) -> list[str]:
+    return [f"{s}@{kind}" for s in symbols for kind in ("kline_1m", "aggTrade", "miniTicker")]
+
+
+def futures_streams(symbols: list[str]) -> list[str]:
+    # a coin without a futures market just never sends liquidation events
+    return [f"{s}@forceOrder" for s in symbols]
+
+
+# Kept for anything that imported them: the default (BTC + ETH) set
+SPOT_STREAMS = spot_streams(DEFAULT_SYMBOLS)
+FUTURES_STREAMS = futures_streams(DEFAULT_SYMBOLS)
+
+_conn_tasks: list = []          # the two stream connections (not the anomaly loop)
+_subscribed: list[str] = []
 
 
 @dataclass
@@ -176,7 +182,7 @@ def get_ws_context(symbol: str = "btcusdt") -> str:
     label = symbol.replace("usdt", "").upper()
     s = get_realtime_state(symbol)
     lines = [f"REAL-TIME STREAM — {label} (WebSocket, sub-second):"]
-    lines.append(f"  Live price:    ${s['price']:,.2f}")
+    lines.append(f"  Live price:    ${s['price']:,.6g}")
     lines.append(f"  5m change:     {s['price_change_5m_pct']:+.2f}%")
     lines.append(f"  Buy pressure:  {s['buy_pressure_pct']:.0f}% (1m window)")
 
@@ -552,25 +558,60 @@ async def _anomaly_loop():
 
 # ── Public lifecycle ────────────────────────────────────────────────────────
 
-async def start():
-    """Start all WebSocket streams and the anomaly detection loop."""
+def _open_connections(symbols: list[str]) -> list:
+    global _conn_tasks, _subscribed
+    for sym in symbols:
+        ss = _get_sym(sym)
+        if not ss._current_1m_start:
+            ss._current_1m_start = time.time()
+    _conn_tasks = [
+        asyncio.create_task(_connect_stream(SPOT_WS, spot_streams(symbols), "spot")),
+        asyncio.create_task(_connect_stream(FUTURES_WS, futures_streams(symbols), "futures")),
+    ]
+    _subscribed = list(symbols)
+    return _conn_tasks
+
+
+async def start(symbols: list[str] | None = None):
+    """Start the WebSocket streams for `symbols` (stream names, e.g. "solusdt")
+    and the anomaly detection loop."""
     global _stop_event, state
     _stop_event = asyncio.Event()
-
-    # Initialize per-symbol state
-    for sym in ("btcusdt", "ethusdt"):
-        ss = _get_sym(sym)
-        ss._current_1m_start = time.time()
+    symbols = sorted(set(symbols or DEFAULT_SYMBOLS) | {"btcusdt"})   # BTC: market context
     state = _get_sym("btcusdt")
-
-    tasks = [
-        asyncio.create_task(_connect_stream(SPOT_WS, SPOT_STREAMS, "spot")),
-        asyncio.create_task(_connect_stream(FUTURES_WS, FUTURES_STREAMS, "futures")),
-        asyncio.create_task(_anomaly_loop()),
-    ]
-
-    logger.info("WebSocket streams starting (spot + futures + anomaly detector)")
+    tasks = _open_connections(symbols) + [asyncio.create_task(_anomaly_loop())]
+    logger.info("WebSocket streams starting for %s (spot + futures + anomaly detector)",
+                ", ".join(symbols))
     return tasks
+
+
+async def resubscribe(symbols: list[str]) -> bool:
+    """
+    Follow the traded coins: reconnect with a new stream set when it changed.
+    Binance's combined-stream URL is fixed at connect time, so this closes
+    the two connections and opens new ones (a second or two without ticks).
+    Returns True if it reconnected.
+    """
+    symbols = sorted(set(symbols) | {"btcusdt"})
+    if _stop_event is None or _stop_event.is_set() or symbols == sorted(_subscribed):
+        return False
+    old = list(_conn_tasks)
+    for t in old:
+        t.cancel()
+    for t in old:
+        try:
+            await t
+        except (asyncio.CancelledError, Exception):
+            pass
+    added = sorted(set(symbols) - set(_subscribed))
+    removed = sorted(set(_subscribed) - set(symbols))
+    _open_connections(symbols)
+    logger.info("WebSocket resubscribed: +%s −%s", added or "none", removed or "none")
+    return True
+
+
+def subscribed() -> list[str]:
+    return list(_subscribed)
 
 
 async def stop():

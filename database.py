@@ -1,117 +1,149 @@
 """
-MySQL-backed data layer.
+PostgreSQL data layer (psycopg 3).
 All trade logging, snapshots, lessons, and reviews live here.
+
+The code was written against MySQL/pymysql, and this layer keeps what it
+relied on: rows as dicts, JSON columns returned as JSON *text* (callers
+json.loads them), Python bools stored as 0/1 in SMALLINT flag columns, and
+naive local timestamps. The schema is postgres_schema.sql, applied
+idempotently by init().
 """
 from __future__ import annotations
 
 import json
 import logging
+import os
+import threading
 from datetime import datetime, timezone
 
-import pymysql
-from pymysql.cursors import DictCursor
+import psycopg
+from psycopg.adapt import Dumper
+from psycopg.rows import dict_row
+from psycopg.types.json import set_json_loads
 
 import config
 
 logger = logging.getLogger(__name__)
 
-_pool: pymysql.Connection | None = None
+SCHEMA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "postgres_schema.sql")
+STATEMENT_TIMEOUT_MS = 30_000
+
+# One connection PER THREAD. A connection must not run two queries at once,
+# and the bot runs blocking work (Claude analysis, order execution) in worker
+# threads via asyncio.to_thread while Telegram handlers keep querying on the
+# event-loop thread.
+_local = threading.local()
 
 
-def _db() -> pymysql.Connection:
-    """Get or create a MySQL connection (auto-reconnects)."""
-    global _pool
-    if _pool is None or not _pool.open:
-        _pool = pymysql.connect(
-            host=config.MYSQL_HOST,
-            port=config.MYSQL_PORT,
-            user=config.MYSQL_USER,
-            password=config.MYSQL_PASSWORD,
-            database=config.MYSQL_DATABASE,
-            charset="utf8mb4",
-            cursorclass=DictCursor,
-            autocommit=True,
-            connect_timeout=10,
-            read_timeout=30,
-            write_timeout=30,
-        )
-    else:
-        _pool.ping(reconnect=True)
-    return _pool
+class _BoolAsSmallint(Dumper):
+    """True/False → 1/0: flag columns are SMALLINT (queries say `active = 1`)."""
+    oid = psycopg.adapters.types["int2"].oid
+
+    def dump(self, obj):
+        return b"1" if obj else b"0"
 
 
-def _execute(sql: str, params: tuple = (), fetch: str = "none") -> list | dict | int:
-    """Execute SQL and return results. fetch: 'none', 'one', 'all'."""
-    conn = _db()
-    with conn.cursor() as cur:
-        cur.execute(sql, params)
-        if fetch == "one":
-            return cur.fetchone()
-        elif fetch == "all":
-            return cur.fetchall() or []
-        return cur.lastrowid
+def _json_text(data):
+    return data.decode() if isinstance(data, (bytes, bytearray, memoryview)) else data
+
+
+def _local_timezone() -> str:
+    """
+    The bot machine's IANA time zone. Timestamps are naive and the code
+    compares them with Python's local clock, as it did when MySQL stored them
+    in the (same) server's SYSTEM zone — so the session must use this zone,
+    not whatever the Postgres server or its container defaults to.
+    Override with DB_TIMEZONE.
+    """
+    tz = os.getenv("DB_TIMEZONE") or os.getenv("TZ", "").lstrip(":")
+    if tz:
+        return tz
+    try:
+        with open("/etc/timezone") as f:
+            tz = f.read().strip()
+        if tz:
+            return tz
+    except OSError:
+        pass
+    try:
+        link = os.path.realpath("/etc/localtime")
+        if "/zoneinfo/" in link:
+            return link.split("/zoneinfo/", 1)[1]
+    except OSError:
+        pass
+    return "UTC"
+
+
+def _connect() -> psycopg.Connection:
+    conn = psycopg.connect(
+        config.DATABASE_URL,
+        autocommit=True,
+        row_factory=dict_row,
+        connect_timeout=10,
+        options=f"-c statement_timeout={STATEMENT_TIMEOUT_MS} "
+                f"-c TimeZone={_local_timezone()}",
+    )
+    conn.adapters.register_dumper(bool, _BoolAsSmallint)
+    set_json_loads(_json_text, conn)        # JSON/JSONB come back as text, as with MySQL
+    return conn
+
+
+def _db() -> psycopg.Connection:
+    """Get or create this thread's connection."""
+    conn = getattr(_local, "conn", None)
+    if conn is None or conn.closed or conn.broken:
+        conn = _connect()
+        _local.conn = conn
+    return conn
+
+
+def _execute(sql: str, params: tuple = (), fetch: str = "none") -> list | dict | int | None:
+    """
+    Execute SQL and return results. fetch: 'none', 'one', 'all', or 'id'
+    (an INSERT: appends RETURNING id and returns the new row's id).
+    A connection the server dropped (restart, network) is replaced and the
+    statement retried once.
+    """
+    if fetch == "id":
+        sql = sql.rstrip().rstrip(";") + " RETURNING id"
+    for attempt in (1, 2):
+        conn = _db()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(sql, params or None)
+                if fetch == "one":
+                    return cur.fetchone()
+                if fetch == "all":
+                    return cur.fetchall() or []
+                if fetch == "id":
+                    row = cur.fetchone()
+                    return row["id"] if row else None
+                return cur.rowcount
+        except psycopg.OperationalError:
+            if attempt == 2 or not conn.broken:
+                raise
+            logger.warning("Database connection lost — reconnecting")
+            _local.conn = None
 
 
 # ── Bootstrap ───────────────────────────────────────────────────────────────
 
-def _column_exists(table: str, column: str) -> bool:
-    """Check if a column exists in the given table (MySQL-safe)."""
-    row = _execute(
-        """SELECT COUNT(*) AS cnt FROM INFORMATION_SCHEMA.COLUMNS
-           WHERE TABLE_SCHEMA = DATABASE()
-             AND TABLE_NAME = %s AND COLUMN_NAME = %s""",
-        (table, column),
-        fetch="one",
-    )
-    return bool(row and row.get("cnt", 0))
-
-
-def _migrate_lessons():
-    """
-    Idempotent migration — adds new columns to the lessons table.
-    Safe to run on every startup; skips columns that already exist.
-
-    New columns:
-      trade_id      INT NULL        — ID of the trade that triggered the lesson
-      category      VARCHAR(50) NULL — timing | risk_management | technical | sentiment | macro
-      times_applied INT DEFAULT 0   — how many times Claude cited this lesson in a decision
-    """
-    migrations = [
-        ("trade_id",      "ALTER TABLE lessons ADD COLUMN trade_id INT NULL"),
-        ("category",      "ALTER TABLE lessons ADD COLUMN category VARCHAR(50) NULL"),
-        ("times_applied", "ALTER TABLE lessons ADD COLUMN times_applied INT NOT NULL DEFAULT 0"),
-    ]
-    for col, sql in migrations:
-        if not _column_exists("lessons", col):
-            try:
-                _execute(sql)
-                logger.info("DB migration: added lessons.%s", col)
-            except Exception as exc:
-                logger.warning("DB migration failed for lessons.%s: %s", col, exc)
-
-
-def _ensure_state_table():
-    """Durable key-value state (halt flags etc.) that must survive restarts."""
-    _execute(
-        """CREATE TABLE IF NOT EXISTS bot_state (
-               k          VARCHAR(50) PRIMARY KEY,
-               v          TEXT        NOT NULL,
-               updated_at TIMESTAMP   NOT NULL DEFAULT CURRENT_TIMESTAMP
-                          ON UPDATE CURRENT_TIMESTAMP
-           ) ENGINE=InnoDB"""
-    )
+def _apply_schema():
+    """Create any missing table/index (the schema file is idempotent)."""
+    with open(SCHEMA_FILE) as f:
+        ddl = f.read()
+    _db().execute(ddl)
 
 
 def init():
-    """Verify MySQL connection and run idempotent migrations."""
+    """Verify the PostgreSQL connection and apply the schema."""
     try:
         _execute("SELECT 1", fetch="one")
-        logger.info("MySQL connected OK (%s@%s/%s)",
-                     config.MYSQL_USER, config.MYSQL_HOST, config.MYSQL_DATABASE)
-        _migrate_lessons()
-        _ensure_state_table()
+        info = _db().info
+        logger.info("PostgreSQL connected OK (%s@%s/%s)", info.user, info.host, info.dbname)
+        _apply_schema()
     except Exception as exc:
-        logger.error("MySQL connection failed: %s", exc)
+        logger.error("PostgreSQL connection/schema failed: %s", exc)
         raise
 
 
@@ -120,7 +152,7 @@ def init():
 def set_state(key: str, value: str):
     _execute(
         "INSERT INTO bot_state (k, v) VALUES (%s, %s) "
-        "ON DUPLICATE KEY UPDATE v = VALUES(v)",
+        "ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v, updated_at = LOCALTIMESTAMP",
         (key, str(value)),
     )
 
@@ -147,6 +179,20 @@ def get_position(symbol: str) -> dict:
     cost = float(d.get("cost", 0.0))
     avg  = cost / qty if qty > 1e-9 else 0.0
     return {"qty": qty, "cost": cost, "avg_entry": avg}
+
+
+def list_position_symbols() -> list[str]:
+    """Symbols with an open (qty > 0) tracked position, e.g. ["BTC/USDT"]."""
+    rows = _execute("SELECT k, v FROM bot_state WHERE k LIKE %s", ("position\\_%",),
+                    fetch="all")
+    out = []
+    for r in rows:
+        try:
+            if float(json.loads(r["v"]).get("qty", 0)) > 0:
+                out.append(r["k"][len("position_"):])
+        except (ValueError, TypeError):
+            continue
+    return out
 
 
 def update_position(symbol: str, action: str, filled_qty: float, filled_usd: float):
@@ -186,17 +232,24 @@ def log_trade(result: dict, decision: dict, snapshot: dict) -> str:
             1 if result["success"] else 0,
             result.get("error"),
         ),
+        fetch="id",
     )
     return str(row_id)
 
 
-def get_recent_trades(n: int = 5) -> list[dict]:
+def get_recent_trades(n: int = 5, actionable: bool = False) -> list[dict]:
+    """
+    Newest first. actionable=True keeps only executed buys/sells: windows
+    that judge trading (Kelly, the loss streak, analytics) must use it, or
+    the holds every analysed coin logs each cycle push real trades out.
+    """
     # price_after_4h + market are needed for per-trade P&L (win rate, Kelly,
     # analytics) and per-asset breakdown — see trade_pnl.decision_pnl_pct.
+    where = "WHERE action IN ('buy', 'sell') AND success = 1" if actionable else ""
     rows = _execute(
-        """SELECT id, created_at, action, amount_usd, price, success, error,
+        f"""SELECT id, created_at, action, amount_usd, price, success, error,
                   outcome, price_after_4h, decision, market
-           FROM trades ORDER BY created_at DESC LIMIT %s""",
+           FROM trades {where} ORDER BY created_at DESC LIMIT %s""",
         (n,),
         fetch="all",
     )
@@ -230,7 +283,7 @@ def get_unevaluated_trades(limit: int = 10) -> list[dict]:
     return _execute(
         f"""SELECT * FROM trades
            WHERE outcome IS NULL AND success = 1
-             AND created_at <= NOW() - INTERVAL {horizon} HOUR
+             AND created_at <= LOCALTIMESTAMP - INTERVAL '1 hour' * {horizon}
            ORDER BY created_at ASC LIMIT %s""",
         (limit,), fetch="all",
     )
@@ -242,6 +295,15 @@ def update_trade_outcome(trade_id: str, outcome: str, price_after: float):
                   lesson_generated = %s WHERE id = %s""",
         (outcome, price_after, 1 if outcome == "wrong" else 0, trade_id),
     )
+
+
+def count_holds(since: datetime | None = None) -> int:
+    """Hold decisions logged (since `since`, else ever)."""
+    row = _execute(
+        "SELECT COUNT(*) AS n FROM trades WHERE action = 'hold'"
+        + (" AND created_at >= %s" if since else ""),
+        (since,) if since else (), fetch="one")
+    return int(row["n"]) if row else 0
 
 
 def get_trades_in_period(start: datetime, end: datetime) -> list[dict]:
@@ -263,9 +325,14 @@ def get_trades_in_period(start: datetime, end: datetime) -> list[dict]:
 
 # ── Portfolio snapshots ───────────────────────────────────────────────────────
 
-def save_snapshot(usdt: float, btc: float, price: float) -> float:
-    """Save portfolio snapshot, return total USD value."""
-    total = usdt + btc * price
+def save_snapshot(usdt: float, btc: float, price: float,
+                  total_usd: float | None = None) -> float:
+    """
+    Save portfolio snapshot, return total USD value. Pass total_usd (the whole
+    portfolio, every asset) — usdt + btc * price alone leaves out ETH and
+    anything else held, and the circuit breakers read this total.
+    """
+    total = total_usd if total_usd is not None else usdt + btc * price
     _execute(
         "INSERT INTO portfolio_snapshots (usdt, btc, price, total_usd) VALUES (%s, %s, %s, %s)",
         (usdt, btc, price, total),
@@ -295,7 +362,7 @@ def save_lesson(
     """
     row_id = _execute(
         "INSERT INTO lessons (lesson, source, trade_id, category, active) VALUES (%s, %s, %s, %s, 1)",
-        (text, source, trade_id, category),
+        (text, source, trade_id, category), fetch="id",
     )
     return str(row_id)
 
@@ -516,6 +583,7 @@ def insert_coin_research(data: dict) -> int:
             data.get("github_commits_4w"), data.get("twitter_followers"),
             json.dumps(data.get("raw_data")) if data.get("raw_data") else None,
         ),
+        fetch="id",
     )
 
 
@@ -524,10 +592,10 @@ def upsert_watchlist(data: dict):
     _execute(
         """INSERT INTO coin_watchlist (coin_id, symbol, name, entry_price, target_usd, research_id, active)
            VALUES (%s, %s, %s, %s, %s, %s, 1)
-           ON DUPLICATE KEY UPDATE
-             symbol = VALUES(symbol), name = VALUES(name),
-             entry_price = VALUES(entry_price), target_usd = VALUES(target_usd),
-             research_id = VALUES(research_id), active = 1""",
+           ON CONFLICT (coin_id) DO UPDATE SET
+             symbol = EXCLUDED.symbol, name = EXCLUDED.name,
+             entry_price = EXCLUDED.entry_price, target_usd = EXCLUDED.target_usd,
+             research_id = EXCLUDED.research_id, active = 1""",
         (
             data["coin_id"], data["symbol"], data.get("name"),
             data.get("entry_price", 0), data.get("target_usd", 0),

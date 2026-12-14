@@ -22,6 +22,9 @@ set -euo pipefail
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SERVICE_NAME="crypto-bot"
 USER="$(whoami)"
+# The API speaks plain HTTP: keep it on loopback and reach it through nginx
+# (HTTPS). Set API_HOST=0.0.0.0 before running this only if you know why.
+API_HOST="${API_HOST:-127.0.0.1}"
 
 echo "══════════════════════════════════════════"
 echo "  Crypto Bot Deployment — Ubuntu 24.04"
@@ -70,7 +73,7 @@ if [ ! -f "$APP_DIR/.env" ]; then
     echo "  You MUST set these before starting:"
     echo "    ANTHROPIC_API_KEY, BINANCE_API_KEY, BINANCE_SECRET"
     echo "    TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID"
-    echo "    SUPABASE_URL, SUPABASE_KEY"
+    echo "    PG_PASSWORD (or DATABASE_URL), API_SECRET_KEY"
     echo ""
     read -p "  Press Enter after editing .env (or Ctrl+C to abort)..."
 else
@@ -85,7 +88,7 @@ fi
 echo "▸ Installing systemd service..."
 sudo tee /etc/systemd/system/${SERVICE_NAME}.service > /dev/null << UNIT
 [Unit]
-Description=Claude-Powered BTC+ETH Trading Bot
+Description=Claude-Powered Multi-Coin Trading Bot
 After=network-online.target
 Wants=network-online.target
 
@@ -125,14 +128,14 @@ echo "▸ Installing API server service..."
 sudo tee /etc/systemd/system/${SERVICE_NAME}-api.service > /dev/null << UNIT2
 [Unit]
 Description=Crypto Bot API Server (FastAPI)
-After=network-online.target mysql.service
+After=network-online.target postgresql.service
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=$USER
 WorkingDirectory=$APP_DIR
-ExecStart=$APP_DIR/venv/bin/uvicorn api_server:app --host 0.0.0.0 --port 8100
+ExecStart=$APP_DIR/venv/bin/uvicorn api_server:app --host $API_HOST --port 8100
 Restart=always
 RestartSec=10
 
@@ -151,7 +154,7 @@ UNIT2
 
 sudo systemctl daemon-reload
 sudo systemctl enable ${SERVICE_NAME}-api
-echo "  ✓ API server installed: ${SERVICE_NAME}-api.service (port 8100)"
+echo "  ✓ API server installed: ${SERVICE_NAME}-api.service ($API_HOST:8100 — put nginx/HTTPS in front)"
 
 # ── 7. Install logrotate ────────────────────────────────────────────────────
 echo "▸ Installing logrotate config..."
@@ -178,11 +181,14 @@ echo "════════════════════════�
 echo "  ✅ Deployment complete!"
 echo "══════════════════════════════════════════"
 echo ""
-echo "  MySQL setup (run once):"
-echo "    sudo mysql -e \"CREATE DATABASE IF NOT EXISTS crypto_bot;\""
-echo "    sudo mysql -e \"CREATE USER IF NOT EXISTS 'crypto_bot'@'localhost' IDENTIFIED BY 'YOUR_PASSWORD';\""
-echo "    sudo mysql -e \"GRANT ALL ON crypto_bot.* TO 'crypto_bot'@'localhost';\""
-echo "    sudo mysql crypto_bot < $APP_DIR/mysql_schema.sql"
+echo "  PostgreSQL setup (run once):"
+echo "    sudo apt install -y postgresql"
+echo "    sudo -u postgres psql -c \"CREATE USER crypto_bot WITH PASSWORD 'YOUR_PASSWORD';\""
+echo "    sudo -u postgres psql -c \"CREATE DATABASE crypto_bot OWNER crypto_bot;\""
+echo "    (the bot creates its tables on first start — postgres_schema.sql)"
+echo "  Moving from MySQL? Stop both services, then:"
+echo "    $APP_DIR/venv/bin/python $APP_DIR/migrate_mysql_to_postgres.py --check"
+echo "    $APP_DIR/venv/bin/python $APP_DIR/migrate_mysql_to_postgres.py"
 echo ""
 echo "  Commands:"
 echo "    sudo systemctl start crypto-bot       # Start the bot"
@@ -194,8 +200,8 @@ echo "    journalctl -u crypto-bot -f           # Bot logs"
 echo "    tail -f $APP_DIR/logs/api.log         # API logs"
 echo ""
 echo "  First run checklist:"
-echo "    1. Create MySQL database (see above)"
-echo "    2. Set MYSQL_PASSWORD and API_SECRET_KEY in .env"
+echo "    1. Create the PostgreSQL database (see above)"
+echo "    2. Set PG_PASSWORD (or DATABASE_URL) and API_SECRET_KEY in .env"
 echo "    3. Start with TESTNET=true first"
 echo "    4. Start both services: sudo systemctl start crypto-bot crypto-bot-api"
 echo "    5. Send /start in Telegram"

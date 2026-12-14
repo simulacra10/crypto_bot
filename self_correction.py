@@ -84,7 +84,7 @@ def _outcome(action: str, trade_price: float, now_price: float,
 
 
 def _generate_lesson(trade: dict, pct: float, result: str, symbol: str) -> str:
-    # MySQL JSON columns arrive as strings — parse before .get()
+    # JSON columns arrive as strings — parse before .get()
     m = trade.get("market") or {}
     if isinstance(m, str):
         m = json.loads(m or "{}")

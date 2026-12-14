@@ -1,13 +1,15 @@
-# 🤖 Claude Crypto Bot — AI-Powered BTC & ETH Trading System
+# 🤖 Claude Crypto Bot — AI-Powered Multi-Coin Trading System
 
-An **open-source AI cryptocurrency trading bot** built with **Claude AI (Anthropic)** — a multi-agent analysis pipeline, a machine-learning ensemble, real-time WebSocket monitoring, and a full Next.js dashboard. It trades **BTC/USDT and ETH/USDT on Binance** with automated risk management, a self-learning feedback loop, and Telegram control.
+An **open-source AI cryptocurrency trading bot** built with **Claude AI (Anthropic)** — a multi-agent analysis pipeline, a machine-learning ensemble, real-time WebSocket monitoring, and a full Next.js dashboard. It trades **a checked list of liquid coins on Binance spot** (BTC and ETH every cycle, plus the strongest alts by momentum), with automated risk management, a self-learning feedback loop, and Telegram control. Every live trade waits for your ✅ in Telegram.
 
 **Built by [Dinesh Wijethunga](https://dineshstack.com)** — full-stack developer & crypto trading-system architect.
+
+> **About this fork** ([simulacra10/crypto_bot](https://github.com/simulacra10/crypto_bot)): adds live-trading safety fixes, multi-coin trading from a checked allowlist, `/risk` limits you can change from Telegram, a separately budgeted speculative sleeve (`/spec`) with bot suggestions, and a move from MySQL to PostgreSQL. See [Using the Bot](#-using-the-bot) for how to run it.
 
 [![Python](https://img.shields.io/badge/Python-3.12-blue?logo=python)](https://python.org)
 [![Claude AI](https://img.shields.io/badge/Claude-Fable%205%20%2B%20Haiku-orange?logo=anthropic)](https://anthropic.com)
 [![Binance](https://img.shields.io/badge/Binance-Spot%20API-yellow?logo=binance)](https://binance.com)
-[![MySQL](https://img.shields.io/badge/MySQL-8.0-blue?logo=mysql)](https://mysql.com)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-blue?logo=postgresql)](https://www.postgresql.org)
 [![Next.js](https://img.shields.io/badge/Next.js-16-black?logo=next.js)](https://nextjs.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
@@ -35,7 +37,9 @@ An **open-source AI cryptocurrency trading bot** built with **Claude AI (Anthrop
 - [Telegram Commands](#-telegram-commands)
 - [Installation](#-installation)
 - [Configuration](#-configuration)
+- [Using the Bot](#-using-the-bot)
 - [Going Live](#-going-live)
+- [Running the Tests](#-running-the-tests)
 - [Project Structure](#-project-structure)
 - [Contributing — Collaborators Wanted](#-contributing--collaborators-wanted)
 - [Write-ups](#-write-ups)
@@ -49,18 +53,25 @@ An **open-source AI cryptocurrency trading bot** built with **Claude AI (Anthrop
 - **ML Stacking Ensemble** — XGBoost + LightGBM meta-learner with 86% accuracy, trained on 5000+ candles across 3 timeframes
 - **HMM 5-State Regime Detection** — Hidden Markov Model classifies market as strong_trend, weak_trend, range, high_vol, or crash with 3-bar persistence filter
 - **15+ Data Sources** — Technical indicators, derivatives, news, social sentiment, on-chain, options, whale monitoring, macro correlations, MVRV-Z score
-- **Multi-Asset Trading** — BTC/USDT and ETH/USDT with independent analysis cycles
+- **Multi-Coin Trading** — a checked allowlist of 10 liquid coins (`config.UNIVERSE`), validated against Binance at startup. Each cycle analyses BTC and ETH, every coin the bot holds, and the top 3 of the rest by momentum, strongest first. Each coin is analysed as itself: its own name, news, prices and limits
 - **Self-Learning Loop** — Grades each decision against its outcome (default 12h window), turns mistakes into one-line lessons, and injects them into future Claude prompts
 
 ### Risk Management
 - **Quarter-Kelly Position Sizing** — Conservative 0.25× Kelly with 10pp win-rate discount
 - **ATR-Based Regime Stops** — Dynamic stop-loss/take-profit that adapts to volatility regime
-- **5 Circuit Breakers** — Daily loss gate (3%), consecutive loss pause (5), drawdown sizing reduction (10%), full halt (20%), equity MA filter
+- **Circuit Breakers** — Daily loss halt (3%), weekly loss halt (6%), 5 consecutive losses, drawdown sizing cut (10%) and full halt (20%), 3 failed cycles in a row, equity MA filter
+- **No-Edge Skip** — once 20+ trades have an outcome and Kelly says there's no edge, buys are skipped instead of forced to the minimum size
+- **Per-Coin Limits** — each coin has its own max trade and max share of the portfolio; at most 4 coins held at once
 - **RL Position Management** — Q-learning agent adjusts position sizing based on market state and PnL
-- **Live Trade Approval** — Every buy/sell in live mode requires Telegram ✅ confirmation
+- **Live Trade Approval** — Every buy/sell (take-profits included) in live mode waits for your Telegram ✅, with ½× / 2× size buttons showing the exact order
+
+### Your Controls (Telegram)
+- **`/risk`** — change trade size, per-coin and total-crypto caps, and tighten circuit breakers from chat, always inside hard ceilings set in code
+- **Speculative Sleeve (`/spec`)** — trade coins outside the allowlist with your own separate budget and exits; its losses never trip the main circuit breakers
+- **Bot Suggestions** — while the sleeve has a budget, the bot proposes up to 2 researched spec trades a day; nothing is bought without your press, and `/spec suggestions` tracks how its picks did
 
 ### Real-Time Monitoring
-- **Binance WebSocket Streams** — Sub-second price updates for BTC + ETH
+- **Binance WebSocket Streams** — Sub-second price updates for every coin traded or held (BTC always)
 - **Flash Crash Detection** — >2% drop in 5 minutes → Telegram alert + emergency analysis
 - **Volume Spike Detection** — 5× above average triggers alert
 - **Liquidation Cascade Monitoring** — Futures liquidation data from Binance
@@ -104,8 +115,8 @@ An **open-source AI cryptocurrency trading bot** built with **Claude AI (Anthrop
 │                    VPS (Ubuntu 24.04)                │
 │                                                     │
 │  ┌──────────────┐    ┌──────────────┐   ┌────────┐ │
-│  │  Trading Bot  │───▶│    MySQL     │◀──│  API   │ │
-│  │  (main.py)    │    │  (8 tables)  │   │ Server │ │
+│  │  Trading Bot  │───▶│  PostgreSQL  │◀──│  API   │ │
+│  │  (main.py)    │    │  (14 tables) │   │ Server │ │
 │  └──────┬───────┘    └──────────────┘   │ :8100  │ │
 │         │                                └───┬────┘ │
 │  ┌──────▼───────┐                           │      │
@@ -137,7 +148,7 @@ An **open-source AI cryptocurrency trading bot** built with **Claude AI (Anthrop
 | **Feature Selection** | Boruta-SHAP (with scikit-learn fallback) |
 | **Trading** | Binance Spot API via CCXT |
 | **Real-Time Data** | Binance WebSocket (websockets library) |
-| **Database** | MySQL 8.0 (pymysql) |
+| **Database** | PostgreSQL 17 (psycopg 3) |
 | **API Server** | FastAPI + Uvicorn |
 | **Dashboard** | Next.js 16, React 19, Tailwind CSS 4, Recharts, TradingView Lightweight Charts |
 | **Bot Control** | python-telegram-bot (Telegram Bot API) |
@@ -162,12 +173,12 @@ Analyzes external signals from 8 data sources. Runs in **parallel** with Agent 1
 
 ### Agent 3: Decision Maker
 Synthesizes both assessments + ML prediction + portfolio state + past lessons. Has hard rules:
-- Won't buy if BTC allocation > 55%
+- Won't buy when the coin is near its allocation cap (5 points under it: 55% for BTC, 20% for ETH, 10% for alts)
 - Won't sell if RSI > 45 (avoid panic-selling uptrends)
 - Defaults to HOLD when signals conflict
 - Rejects trades with R:R < 1.0
 
-All Claude API calls are **logged** to MySQL with full prompt + response for audit transparency.
+All Claude API calls are **logged** to the database with full prompt + response for audit transparency.
 
 ---
 
@@ -194,12 +205,18 @@ All Claude API calls are **logged** to MySQL with full prompt + response for aud
 |-----------|-------------|
 | **Quarter-Kelly Sizing** | 0.25× Kelly fraction with 10pp win-rate discount, 20% hard cap |
 | **ATR Regime Stops** | 1.5× ATR in loss streaks, 2× normal, 3× in high vol |
-| **Circuit Breakers** | Daily 3% halt, 5 loss pause, 10% sizing cut, 20% full halt |
+| **Circuit Breakers** | Daily 3% halt, weekly 6% halt, 5 consecutive losses, 10% drawdown sizing cut, 20% full halt, 3 failed cycles. A halt survives restarts until you send `/start` |
+| **No-Edge Skip** | With 20+ evaluated trades and Kelly ≤ 0, buys are skipped (sells are never blocked) |
 | **RL Position Manager** | Q-learning adjusts sizing (0.3×–1.2×) based on RSI/trend/vol/PnL state |
-| **Live Approval** | Telegram ✅/❌ buttons for every trade in live mode |
-| **Grid/DCA Strategy** | Auto-activates during sideways regime (BB < 6%, RSI 35-65) |
+| **Live Approval** | Telegram ✅ / ½× / 2× / ❌ buttons for every trade in live mode, take-profits included; expires after 5 minutes |
+| **Telegram Access** | Commands and buttons are accepted only from your chat and your user id (set `TELEGRAM_ALLOWED_USER_IDS` for a group chat) |
+| **Hard Ceilings** | `/risk` can't go above `config.RISK_CEILINGS`, and circuit breakers can only be tightened from chat |
+| **Grid/DCA Strategy** | **Off by default, and testnet only** (`GRID_ENABLED` is ignored in live mode): its levels fall under Binance's $5 minimum and it trades without approval |
+| **Your Own Orders** | The bot tags every order it places and only ever cancels its own, so orders you place by hand on Binance are left alone |
 | **Flash Crash Detection** | >2% drop in 5min → emergency alert + immediate analysis |
-| **Allocation Caps** | BTC max 60%, ETH max 25%, total crypto max 80% |
+| **Allocation Caps** | BTC max 60%, ETH max 25%, other coins max 15% each, total crypto max 80%. Trade size: BTC $6–15, ETH $6–10, alts $6–8 |
+| **Position Limit** | At most 4 coins held at once (`MAX_OPEN_POSITIONS`); a buy that would open a 5th is refused, and new coins stop being analysed until one closes |
+| **Spec Sleeve** | Spec trades have their own budget (off until you set one, at most 25% of the portfolio); their P&L is kept out of the core portfolio the circuit breakers watch |
 
 ---
 
@@ -250,22 +267,33 @@ Dashboard repo: [crypto_bot_dashboard](https://github.com/dineshstack/crypto_bot
 ### Trading
 | Command | Description |
 |---------|-------------|
-| `/start` | Start the trading loop |
-| `/stop` | Pause the bot |
-| `/status` | Portfolio snapshot + live WebSocket data |
-| `/analyze` | Trigger immediate analysis |
+| `/start` | Start the trading loop. Also clears a circuit-breaker halt and restarts the loss-streak count |
+| `/stop` | Pause the bot (stays paused across restarts until `/start`) |
+| `/status` | Portfolio: each coin held with its value, share, average entry and unrealised P&L; open positions out of 4; the coins being analysed; live prices |
+| `/analyze` | Run a full cycle now |
 | `/history` | Last 5 trades with outcomes |
-| `/performance` | Full analytics report |
+| `/performance` | Analytics report with a per-coin section (`/performance 7` for the last 7 days) |
+| `/lessons` | Lessons Claude has learned from past decisions |
+| `/review` | Run the weekly deep review now |
+
+### Your limits and coins
+| Command | Description |
+|---------|-------------|
+| `/risk` | Show every risk setting with its default and allowed range; change or reset one (see [Changing risk limits](#changing-risk-limits)) |
+| `/universe` | The coins the bot may trade, any dropped at startup and why, and which coins the last cycle analysed (anchor, held or top 3) with their momentum scores |
+| `/spec` | Speculative sleeve: status, open (`/spec PEPE 8`), close, suggestions, reset (see [The speculative sleeve](#the-speculative-sleeve)) |
 
 ### Advisory
 | Command | Description |
 |---------|-------------|
 | `/screen` | Scan top 50 coins by momentum |
-| `/report` | Weekly market report (Claude Opus) |
+| `/report` | Weekly market report (Claude Opus); `/report 30` for 30 days |
 | `/thesis SOL` | Investment thesis for any coin |
 | `/thesis SOL 5000` | Thesis for $5K portfolio |
 | `/newcoins` | Scan & score new/trending coins |
 | `/research BTC` | Deep-dive any coin |
+| `/watchlist` | Saved investment watchlist |
+| `/help` | All commands |
 
 ---
 
@@ -273,26 +301,47 @@ Dashboard repo: [crypto_bot_dashboard](https://github.com/dineshstack/crypto_bot
 
 ### Prerequisites
 - Ubuntu 24.04 LTS VPS (8 CPU, 32GB RAM recommended)
-- MySQL 8.0
+- PostgreSQL (15 or newer)
 - Python 3.12
-- Node.js 22+ (for dashboard)
+- A Binance account with a **Spot-only** API key (start with a [testnet](https://testnet.binance.vision) key)
+- An Anthropic API key and a Telegram bot token (from @BotFather)
+- Node.js 22+ (only for the dashboard)
+- A server Binance serves: Binance refuses API requests from some countries (HTTP 451)
 
-### Quick Deploy
+### Quick Start
 ```bash
-git clone https://github.com/dineshstack/crypto_bot.git
+# 1. Get the code
+git clone https://github.com/simulacra10/crypto_bot.git
 cd crypto_bot
-bash deploy/install.sh
+
+# 2. Create the database (once)
+sudo apt install -y postgresql
+sudo -u postgres psql -c "CREATE USER crypto_bot WITH PASSWORD 'YOUR_PASSWORD';"
+sudo -u postgres psql -c "CREATE DATABASE crypto_bot OWNER crypto_bot;"
+
+# 3. Install: Python venv, dependencies, systemd services, logrotate
+bash deploy/install.sh          # creates .env from .env.example and waits while you edit it
+
+# 4. Start the bot and the API server
+sudo systemctl start crypto-bot crypto-bot-api
+journalctl -u crypto-bot -f     # or: tail -f logs/bot.log
 ```
 
-The install script handles: Python venv, pip dependencies, systemd services, logrotate, directory structure.
+The API server listens on `127.0.0.1:8100` only, since it speaks plain HTTP. Reach it through nginx with HTTPS (set `API_HOST` before running `install.sh` to change this).
 
-### MySQL Setup
+Keep `TESTNET=true` in `.env` for the first run. The bot creates its tables on startup, starts its trading loop on its own, and sends a start message to Telegram that includes which coins passed the startup check. Send `/status` and `/universe` to see where it stands.
+
+The bot creates its tables from `postgres_schema.sql` on every start. It's idempotent, so new tables and indexes land on the next restart.
+
+### Moving from MySQL
+The bot used MySQL until December 2026. To bring the history across (trades, lessons, and the saved state: halts, positions, the spec sleeve, `/risk` settings):
 ```bash
-sudo mysql -e "CREATE DATABASE crypto_bot;"
-sudo mysql -e "CREATE USER 'crypto_bot'@'localhost' IDENTIFIED BY 'YOUR_PASSWORD';"
-sudo mysql -e "GRANT ALL ON crypto_bot.* TO 'crypto_bot'@'localhost';"
-sudo mysql crypto_bot < mysql_schema.sql
+sudo systemctl stop crypto-bot crypto-bot-api        # nothing may write during the copy
+venv/bin/python migrate_mysql_to_postgres.py --check  # row counts, writes nothing
+venv/bin/python migrate_mysql_to_postgres.py          # copy (all or nothing, ids kept)
+sudo systemctl start crypto-bot crypto-bot-api
 ```
+It reads the old `MYSQL_*` settings and the new `PG_*` / `DATABASE_URL` from `.env`, and refuses to write into tables that already have rows (`--replace` empties them first, for a re-run).
 
 ### Train ML Model
 ```bash
@@ -304,40 +353,158 @@ python3 -c "import ml_signal, market_data as md; e=md.get_exchange(); ml_signal.
 
 ## ⚙️ Configuration
 
-Copy `.env.example` to `.env` and set:
+### Secrets and settings (`.env`)
 
-```env
-# Claude AI
-ANTHROPIC_API_KEY=sk-ant-...
+Copy `.env.example` to `.env` (the install script does this) and set:
 
-# Binance (Spot API only, no withdrawals)
-BINANCE_API_KEY=your_key
-BINANCE_SECRET=your_secret
+| Setting | Required | What it is |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | yes | Claude API key |
+| `BINANCE_API_KEY`, `BINANCE_SECRET` | yes | Spot trading only, withdrawals off, IP-restricted |
+| `TELEGRAM_BOT_TOKEN` | yes | From @BotFather |
+| `TELEGRAM_CHAT_ID` | yes | Your chat id (from @userinfobot). In a private chat, only you can command the bot |
+| `TELEGRAM_ALLOWED_USER_IDS` | group chats | Comma-separated user ids allowed to run commands and press buttons. In a group without it, everyone is refused |
+| `PG_PASSWORD` | yes | Database password. `PG_HOST`, `PG_PORT`, `PG_USER`, `PG_DATABASE` default to `127.0.0.1`, `5432`, `crypto_bot`, `crypto_bot` |
+| `DATABASE_URL` | instead of `PG_*` | e.g. `postgresql://crypto_bot:pass@127.0.0.1:5432/crypto_bot` |
+| `API_SECRET_KEY` | for the dashboard | `openssl rand -hex 32` |
+| `TESTNET` | | `true` (default) = Binance testnet, no real money. `false` = live |
+| `BOT_AUTO_START` | | `true` (default): the loop starts when the process starts, unless a halt or `/stop` is in force |
+| `GRID_ENABLED` | | `false` (default). Ignored in live mode; leave it off |
+| `DB_TIMEZONE` | | Database session time zone; defaults to the server's |
+| `NEWS_API_KEY`, `COINGECKO_API_KEY`, `LUNARCRUSH_API_KEY` | optional | Higher rate limits / extra sources |
+| `MYSQL_*` | migration only | Read by `migrate_mysql_to_postgres.py`; remove after migrating |
 
-# Telegram
-TELEGRAM_BOT_TOKEN=your_token
-TELEGRAM_CHAT_ID=your_chat_id
+### Strategy settings (`config.py`)
 
-# MySQL
-MYSQL_HOST=127.0.0.1
-MYSQL_PASSWORD=your_password
+These are code settings: change them in `config.py` and restart the bot.
 
-# API (for dashboard)
-API_SECRET_KEY=generate_with_openssl_rand_hex_32
+| Setting | Default | What it does |
+|---|---|---|
+| `UNIVERSE` | BTC ETH SOL XRP BNB DOGE ADA AVAX LINK TON | Coins the bot may trade on its own (USDT pairs). Each is checked against Binance at startup |
+| `SYMBOLS` | BTC, ETH | Anchors: analysed every cycle whatever their rank |
+| `CYCLE_TOP_N` | 3 | Universe coins added each cycle by momentum rank. Each analysed coin costs 3 Claude calls |
+| `MAX_OPEN_POSITIONS` | 4 | Coins the bot may hold at once. Counts coins the bot bought and still holds, BTC and ETH included |
+| `ASSET_CONFIG` / `DEFAULT_ASSET_LIMITS` | BTC $6–15 / 60%, ETH $6–10 / 25%, others $6–8 / 15% | Per-coin trade size and max share of the portfolio |
+| `UNIVERSE_MIN_QUOTE_VOLUME_USD` | $20M | Minimum 24h volume to stay in the universe (skipped on testnet) |
+| `ANALYSIS_INTERVAL_HOURS` | 4 | Time between cycles |
+| `TAKE_PROFIT_PCT` | 1.5 | The bot sells a position this % above its average entry |
+| `APPROVAL_MAX_DRIFT_PCT` | 2% | A live trade isn't placed if the price moved more than this while you were approving |
+| `RISK_CEILINGS` | max trade $30, crypto 90%, one coin 60%, spec 25% | The most `/risk` can ever allow |
+| `ALT_REVIEW_TRADES` | 30 | Alt trades with an outcome before the one-time review reminder |
 
-# Mode
-TESTNET=true
+---
+
+## 🧭 Using the Bot
+
+### What happens each cycle
+
+Every 4 hours (or on `/analyze`):
+
+1. **Portfolio checks.** The bot values every coin held, grades past decisions into lessons, and checks the circuit breakers. If one trips, nothing trades.
+2. **Choosing coins.** It ranks the universe by momentum (7- and 30-day change, 20-day average, from Binance daily candles) and picks BTC, ETH, every coin it holds, and the top 3. `/universe` shows the latest pick.
+3. **Each coin, strongest first:** take-profit check → three Claude agents (+ ML for BTC) → timeframe, allocation and position-limit gates → your approval (live) → order with a stop-loss.
+4. **Summary.** A Telegram message per coin with the decision and the reason.
+
+A hold is the most common outcome. On testnet, trades execute without asking.
+
+### Approving trades (live mode)
+
+Each live trade arrives as a message with the coin, the exact order size after every limit, and the decision's reasoning:
+
+- **✅ Execute**: place the order as shown.
+- **½× / 2×**: place it at half or double size. A button appears only when that size is valid and differs from 1×; 2× is still capped at the coin's max trade.
+- **❌ Reject**, or no answer within 5 minutes: nothing is placed.
+
+Take-profit sells ask the same way.
+
+After you press, the bot checks again before placing the order. It is **not placed** if, while you were deciding, the bot was stopped or halted, the price moved more than 2% (`APPROVAL_MAX_DRIFT_PCT`), or a cap or the position limit was reached. Buys are placed by dollar amount, so an order never spends more than the amount you approved.
+
+### Changing risk limits
+
+```text
+/risk                       show every setting, its default and allowed range
+/risk max_trade 12          largest single trade, any coin ($)
+/risk ETH max_trade 8       largest trade in one coin ($)
+/risk SOL max_alloc 10      one coin's max share of the portfolio (%)
+/risk max_crypto 70         total crypto share of the portfolio (%)
+/risk daily_loss_halt 2     tighten a circuit breaker (they can't be loosened from chat)
+/risk reset max_trade       back to the default (/risk reset = all)
 ```
+
+Values outside a setting's range are refused with the reason. Changes apply straight away and survive restarts.
+
+### Choosing which coins it trades
+
+- **Add or remove a coin:** edit `UNIVERSE` in `config.py` and restart. At startup each coin is checked (USDT pair listed and trading, not a stablecoin/wrapped/leveraged token, exchange minimum within its max trade, ≥ $20M daily volume). Failures are dropped with a reason in the start message and `/universe`.
+- **Change its limits:** add an `ASSET_CONFIG` entry for it, or use `/risk COIN max_trade` / `max_alloc`.
+- **A coin you remove while it's still held** keeps its stop on the exchange and its take-profit check; the bot just stops buying it.
+- Universe coins can't be spec-traded, and spec coins can't be in the universe: a core sell cancels a coin's open orders, which would remove a spec stop.
+
+### The speculative sleeve
+
+For coins outside the universe that you want to trade yourself, with a separate budget:
+
+```text
+/risk spec_budget $20               turn the sleeve on with a fixed budget (or 10% of the portfolio)
+/spec PEPE 8                        buy $8 of PEPE, default stop 25% below entry
+/spec PEPE 8 stop 30 tp 50          your own stop and take-profit
+/spec PEPE 8 nostop                 no stop order
+/spec                               budget, room left, open positions
+/spec close PEPE                    sell a spec position
+/spec suggestions                   how the bot's suggested picks did
+/spec reset                         forget realised losses (restores room)
+```
+
+Every open and close asks for ✅ first, and only one spec order runs at a time, so two approvals can't both spend the same room. Adding to an open position moves its stop to cover the whole position. If a sell only partly fills, the rest stays in the sleeve with its stop put back. Room is the budget minus open cost and realised losses, so losses stop at the budget until you raise it or reset. Spec P&L is kept out of the core portfolio, so it never trips the main circuit breakers.
+
+While the sleeve has a budget, the bot scans new and trending coins once a day and suggests at most 2. Each suggestion has passed code filters (Binance volume, history, price match) and Claude research (score ≥ 70). It shows the research, size and exits with **½× / ✅ Take it / 2× / ❌ Dismiss**, stays open 12 hours, and is refused if the price moved more than 10% since.
+
+### Monitoring
+
+- **`/status`** for positions, **`/performance`** for the record (overall and per coin), **`/history`** for the last trades, **`/lessons`** for what it has learned.
+- **Alerts** arrive on their own: circuit-breaker halts, flash crashes and volume spikes, orders that failed or were left without a stop, and the one-time review after 30 alt trades.
+- **Logs:** `logs/bot.log`; in the database, the `trades` table (every decision, holds included) and the `events` table (trades, coin selections, risk changes, halts).
+
+### Pausing and halts
+
+`/stop` pauses trading, and the pause survives restarts. A circuit breaker halts the same way and tells you why. Review what happened, then `/start` to resume: it clears the halt and restarts the loss-streak count.
+
+While stopped or halted, no buy goes through: core trades and spec buys are refused even if you press ✅ on a prompt sent earlier. `/spec close` still works, since selling only reduces risk. If `/stop` can't save the halt to the database it says so; and if the bot restarts and can't read the halt state, it stays stopped until you send `/start`.
 
 ---
 
 ## 🔴 Going Live
 
+Run on testnet first (see [Rolling out alt coins](#rolling-out-alt-coins)). Then:
+
 1. Create Binance **LIVE** API key — Spot Trading only, no withdrawals, IP-restricted
 2. Set `TESTNET=false` in `.env`
 3. Deposit USDT to Binance Spot wallet
-4. Restart: `sudo systemctl restart crypto-bot`
-5. Every trade now requires your Telegram ✅ approval before executing
+4. Restart: `sudo systemctl restart crypto-bot crypto-bot-api`
+5. Every trade now requires your Telegram ✅ approval before executing (see [Approving trades](#approving-trades-live-mode))
+
+### Rolling out alt coins
+
+1. **Testnet first.** Binance's spot testnet lists only some pairs: the start message and `/universe` show which universe coins it can trade. Let it run a few days and check `/status` (per-coin positions) and `/performance` (per-coin record).
+2. **Live with 3–4 coins.** Trim `config.UNIVERSE` to BTC, ETH and one or two alts for the first live weeks. Alts trade $6–8 and hold at most 15% of the portfolio each, and the bot holds at most `MAX_OPEN_POSITIONS` (4) coins at once.
+3. **Review after ~30 alt trades.** When `ALT_REVIEW_TRADES` (30) alt trades have an outcome, the bot sends their per-coin record once. Widen the universe only if the alts are holding their own.
+
+If "pay fees with BNB" is on in your Binance account, fees come out of your BNB balance and a BNB position slowly shrinks below what the bot has recorded. Turn it off, or leave BNB out of the universe.
+
+---
+
+## 🧪 Running the Tests
+
+```bash
+venv/bin/python -m unittest discover -s tests -t .
+```
+
+The tests use fakes for Binance, Telegram and Claude, so they need no keys and place no orders. The database tests are skipped unless `TEST_DATABASE_URL` points at a PostgreSQL database they may wipe:
+
+```bash
+TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:5432/crypto_bot_test \
+  venv/bin/python -m unittest discover -s tests -t .
+```
 
 ---
 
@@ -351,10 +518,16 @@ crypto_bot/
 ├── market_data.py          # Technical indicators + derivatives + F&G trend
 ├── executor.py             # Trade execution with risk-managed sizing
 ├── risk_manager.py         # Quarter-Kelly + ATR stops + RL adjustment
-├── database.py             # MySQL data layer
+├── database.py             # PostgreSQL data layer
 ├── api_server.py           # FastAPI REST API (20+ endpoints)
 ├── ws_stream.py            # WebSocket real-time data + anomaly detection
-├── multi_asset.py          # ETH/USDT support
+├── multi_asset.py          # Per-coin snapshots + whole-portfolio valuation
+├── universe.py             # Tradable allowlist, checked against Binance at startup
+├── coin_selection.py       # Per-cycle coin ranking + position limit
+├── risk_settings.py        # /risk limits inside hard ceilings
+├── spec_sleeve.py          # Speculative sleeve: budget, opens, exits
+├── spec_suggest.py         # Daily spec-trade suggestions + their track record
+├── trade_pnl.py            # Net per-trade decision P&L (analytics, Kelly)
 ├── analytics.py            # Performance metrics (Sharpe, Sortino, etc.)
 ├── coin_screener.py        # Top 50 coin momentum screening
 ├── report_generator.py     # AI market report generation
@@ -373,8 +546,10 @@ crypto_bot/
 ├── coin_researcher.py      # New coin research + scoring
 ├── backtester.py           # Historical backtesting framework
 ├── config.py               # All configuration + thresholds
-├── mysql_schema.sql        # Database schema (12 tables)
+├── postgres_schema.sql     # Database schema (14 tables, applied on startup)
+├── migrate_mysql_to_postgres.py  # One-off copy from the old MySQL database
 ├── requirements.txt        # Python dependencies
+├── tests/                  # Unit tests (python -m unittest)
 ├── deploy/
 │   ├── install.sh          # Full deployment script
 │   ├── health_check.sh     # System health checker

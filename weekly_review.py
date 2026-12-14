@@ -4,7 +4,7 @@ Weekly deep-review module using Claude Fable 5 (falls back to Opus 4.8).
 Runs once per week (triggered from main.py's loop check).
 Looks at the last 7 days of trades, evaluates performance, and produces:
   - A plain-English performance summary sent to Telegram
-  - 3 new lessons stored in MySQL for future prompt injection
+  - 3 new lessons stored in the database for future prompt injection
 
 Uses adaptive thinking so Opus can reason deeply about patterns.
 """
@@ -40,7 +40,7 @@ def should_run() -> bool:
 def run() -> str:
     """
     Perform the weekly review. Returns a short summary string for Telegram.
-    Saves full review + new lessons to MySQL.
+    Saves full review + new lessons to the database.
     """
     now   = datetime.now(timezone.utc)
     start = now - timedelta(days=REVIEW_INTERVAL_DAYS)
