@@ -43,6 +43,19 @@ SYMBOL  = "BTC/USDT"
 
 # Multi-asset trading — ETH alongside BTC
 SYMBOLS = ["BTC/USDT", "ETH/USDT"]
+
+# The coins the bot may trade ON ITS OWN (universe.py validates them against
+# Binance at startup and drops any that fail). Each uses its ASSET_CONFIG
+# entry, else DEFAULT_ASSET_LIMITS (the alt tier: $6–8 a trade, ≤15% of the
+# portfolio). Universe coins can't be spec-traded — the sleeve and the core
+# strategy would cancel each other's stops. Stablecoins, wrapped and
+# leveraged tokens never belong here. Until per-cycle selection lands, the
+# cycle still analyses SYMBOLS only (each must also be in UNIVERSE).
+UNIVERSE = [
+    "BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "BNB/USDT",
+    "DOGE/USDT", "ADA/USDT", "AVAX/USDT", "LINK/USDT", "TON/USDT",
+]
+UNIVERSE_MIN_QUOTE_VOLUME_USD = 20_000_000   # Binance 24h volume; skipped on testnet
 ASSET_CONFIG = {
     "BTC/USDT": {
         "base": "BTC",

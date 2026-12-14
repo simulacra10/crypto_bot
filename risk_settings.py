@@ -278,6 +278,11 @@ def reset(args: list[str] | None = None) -> str:
 
 # ── Display ────────────────────────────────────────────────────────────────
 
+def coins_with_overrides() -> list[str]:
+    with _lock:
+        return sorted({k.split(".", 1)[0] for k in _overrides if "." in k})
+
+
 def describe(coins: list[str]) -> str:
     """Plain-text table of every setting: value, default, allowed range."""
     def line(label, s, value, default):

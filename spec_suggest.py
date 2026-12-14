@@ -33,6 +33,7 @@ import uuid
 from dataclasses import dataclass
 
 import config
+import universe
 import risk_settings
 import spec_sleeve
 
@@ -106,7 +107,7 @@ def prefilter(exchange, base: str, cg_price: float | None,
     symbol = f"{base}/USDT"
     if base in config.SPEC_EXCLUDED_BASES or spec_sleeve._LEVERAGED.match(base):
         return "stablecoin / fiat / wrapped / leveraged token"
-    if symbol in config.SYMBOLS:
+    if universe.is_core(symbol):
         return "core coin"
     try:
         if symbol in spec_sleeve.load()["positions"]:

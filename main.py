@@ -52,6 +52,7 @@ import config
 import risk_settings
 import spec_sleeve
 import spec_suggest
+import universe
 import market_data as md
 import claude_analyzer
 import executor
@@ -512,7 +513,7 @@ def _anomaly_headline(event: ws_stream.AnomalyEvent) -> str:
     sym = event.symbol.replace("usdt", "").upper()
     kind = event.event_type.replace("_", " ")
     return (f"{emoji} *{_esc(sym)} {_esc(kind)}* — "
-            f"${_esc(f'{event.price:,.0f}')} \\({_esc(f'{event.change_pct:+.1f}')}% in 5 min\\)\n"
+            f"${_esc(f'{event.price:,.6g}')} \\({_esc(f'{event.change_pct:+.1f}')}% in 5 min\\)\n"
             f"{_esc(event.detail)}")
 
 
@@ -754,6 +755,41 @@ def _core_portfolio() -> dict:
     return spec_sleeve.core_view(multi_asset.get_full_portfolio(exchange), _spec_state())
 
 
+def _cycle_symbols() -> list[str]:
+    """Coins analysed this cycle: SYMBOLS that passed universe validation."""
+    ok = set(universe.tradable())
+    return [s for s in config.SYMBOLS if s in ok]
+
+
+def _stream_symbols() -> list[str]:
+    """Live streams for every coin the bot trades or holds a position in."""
+    syms = list(_cycle_symbols())
+    try:
+        syms += db.list_position_symbols()
+    except Exception:
+        pass
+    return sorted({universe.ws_symbol(s) for s in syms})
+
+
+async def _validate_universe() -> str:
+    """Startup check of config.UNIVERSE against the exchange. Returns a status line."""
+    try:
+        v = await asyncio.to_thread(universe.validate, exchange)
+    except Exception as exc:
+        logger.warning("Universe validation failed (%s) — using the configured list", exc)
+        return "Universe: not validated (exchange unavailable) — using the configured list"
+    db.log_event("universe", f"{len(v.tradable)} tradable, {len(v.dropped)} dropped",
+                 data={"tradable": v.tradable, "dropped": v.dropped})
+    skipped = [s for s in config.SYMBOLS if s not in v.tradable]
+    if skipped:
+        logger.warning("Configured SYMBOLS failing validation, not traded: %s", skipped)
+    line = f"Universe: {len(v.tradable)}/{len(universe.configured())} coins tradable"
+    if v.dropped:
+        line += " — dropped " + ", ".join(
+            f"{s.split('/')[0]} ({r})" for s, r in v.dropped.items())
+    return line
+
+
 async def run_cycle():
     """
     One full interval: portfolio-wide checks once, then one asset cycle per
@@ -771,7 +807,11 @@ async def run_cycle():
     btc_snap = await _portfolio_phase()
     if btc_snap is None:
         return
-    for symbol in config.SYMBOLS:
+    try:   # live streams follow the coins traded / held (no-op when unchanged)
+        await ws_stream.resubscribe(await asyncio.to_thread(_stream_symbols))
+    except Exception as exc:
+        logger.warning("WebSocket resubscribe failed: %s", exc)
+    for symbol in _cycle_symbols():
         await _run_asset_cycle(symbol, snap=btc_snap if symbol == config.SYMBOL else None)
     await _manage_unlisted_positions()
     await _manage_spec_positions()
@@ -789,7 +829,8 @@ async def _manage_unlisted_positions() -> None:
     resting stop-loss stays on the exchange as before.
     """
     try:
-        unlisted = [s for s in db.list_position_symbols() if s not in config.SYMBOLS]
+        cycle = set(_cycle_symbols())
+        unlisted = [s for s in db.list_position_symbols() if s not in cycle]
     except Exception as exc:
         logger.warning("Could not list tracked positions: %s", exc)
         return
@@ -1407,9 +1448,13 @@ async def _start_trading() -> str:
     _daily_date       = datetime.date.today().isoformat()
     _sizing_scale     = 1.0
 
+    # Which universe coins can actually be traded (pair listed, trading,
+    # minimums fit the coin's limits, enough volume)
+    universe_line = await _validate_universe()
+
     # Start WebSocket real-time streams + anomaly detection
     ws_stream.on_anomaly(_on_anomaly)
-    _ws_tasks = await ws_stream.start()
+    _ws_tasks = await ws_stream.start(await asyncio.to_thread(_stream_symbols))
 
     bot_active    = True
     analysis_loop = asyncio.create_task(_loop())
@@ -1425,7 +1470,8 @@ async def _start_trading() -> str:
         f"Portfolio: ${baseline_usd:.2f}\n"
         f"Interval: {config.ANALYSIS_INTERVAL_HOURS}h | "
         f"Stop-loss: -{config.STOP_LOSS_PCT:.0%}\n"
-        f"WebSocket: real-time price + anomaly detection active"
+        f"WebSocket: real-time price + anomaly detection active\n"
+        f"{universe_line}"
     )
 
 
@@ -2268,6 +2314,16 @@ async def cmd_spec(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text)
 
 
+async def cmd_universe(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
+    """/universe — which coins the bot may trade on its own, and why any were dropped."""
+    if not _auth(update):
+        return
+    text = universe.describe()
+    traded = ", ".join(s.split("/")[0] for s in _cycle_symbols()) or "none"
+    text += f"\n\nAnalysed each cycle: {traded}"
+    await update.message.reply_text(text)
+
+
 async def cmd_risk(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """
     /risk                       — show every setting, its range and default
@@ -2278,7 +2334,9 @@ async def cmd_risk(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
     args = list(ctx.args or [])
-    coins = [s.split("/")[0] for s in config.SYMBOLS]
+    # the coins traded now, plus any coin you've set a limit for
+    coins = list(dict.fromkeys([s.split("/")[0] for s in _cycle_symbols()]
+                               + risk_settings.coins_with_overrides()))
     try:
         if not args:
             text = risk_settings.describe(coins)
@@ -2307,6 +2365,7 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         "/stop     — pause the bot\n"
         "/status   — portfolio & market snapshot\n"
         "/risk     — view or change your risk limits\n"
+        "/universe — coins the bot may trade, and any dropped\n"
         "/spec     — speculative sleeve: your own risky trades, own budget\n"
         "/analyze  — run an immediate analysis\n"
         "/history  — last 5 trades with outcomes\n"
@@ -2375,6 +2434,7 @@ def main():
     tg_app.add_handler(CommandHandler("report",    cmd_report))
     tg_app.add_handler(CommandHandler("thesis",    cmd_thesis))
     tg_app.add_handler(CommandHandler("risk",      cmd_risk))
+    tg_app.add_handler(CommandHandler("universe",  cmd_universe))
     tg_app.add_handler(CommandHandler("spec",      cmd_spec))
     tg_app.add_handler(CommandHandler("help",      cmd_help))
     tg_app.add_handler(CallbackQueryHandler(handle_callback))

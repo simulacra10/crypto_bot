@@ -254,6 +254,7 @@ Dashboard repo: [crypto_bot_dashboard](https://github.com/dineshstack/crypto_bot
 | `/stop` | Pause the bot |
 | `/status` | Portfolio snapshot + live WebSocket data |
 | `/risk` | View or change risk limits (per trade, per coin, total crypto, tighter circuit breakers) within hard ceilings set in `config.RISK_CEILINGS` |
+| `/universe` | The coins the bot may trade on its own (`config.UNIVERSE`), checked against Binance at startup — pair listed and trading, minimum order within the coin's max trade, ≥ $20M daily volume — and why any were dropped. Universe coins can't be spec-traded |
 | `/spec` | Speculative sleeve: `/spec PEPE 8 stop 30 tp 50` buys a coin you choose inside its own budget (`/risk spec_budget $20` or `10%`), with an exit you pick; spec losses never trip the main circuit breakers. `/spec close PEPE`, `/spec` for status. While the sleeve has a budget the bot also **suggests** spec trades once a day (new/trending coins that pass code filters and score ≥70 in Claude research) — never bought without your ✅; `/spec suggestions` shows how its picks did |
 | `/analyze` | Trigger immediate analysis |
 | `/history` | Last 5 trades with outcomes |

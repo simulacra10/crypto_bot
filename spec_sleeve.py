@@ -12,7 +12,7 @@ Rules (code-enforced, not advisory):
   (gains don't extend it) — so across trades you can lose at most the
   budget until you raise it or /spec reset.
 - Coins: must be a trading Binance /USDT pair; not a core coin
-  (config.SYMBOLS) or one with a core position; not a stablecoin, fiat,
+  (universe.is_core: UNIVERSE + SYMBOLS) or one with a core position; not a stablecoin, fiat,
   wrapped or leveraged token. Thin 24h volume is a warning, not a refusal —
   you decide.
 - Exits are chosen per trade: a stop % (market STOP_LOSS where the pair
@@ -38,6 +38,7 @@ import time
 from dataclasses import dataclass, field
 
 import config
+import universe
 import risk_settings
 
 logger = logging.getLogger(__name__)
@@ -206,8 +207,9 @@ def check_open(exchange, base: str, usd: float, stop_pct: float | None,
     if base in config.SPEC_EXCLUDED_BASES or _LEVERAGED.match(base):
         raise ValueError(f"{base} can't be spec-traded (stablecoin, fiat, wrapped "
                          f"or leveraged token)")
-    if symbol in config.SYMBOLS:
-        raise ValueError(f"{base} is a core coin — the bot trades it; spec is for others")
+    if universe.is_core(symbol):
+        raise ValueError(f"{base} is a core coin (in the bot's universe) — the bot trades "
+                         f"it; spec is for others")
     try:
         import database as db
         if db.get_position(symbol)["qty"] > 0:
