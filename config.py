@@ -113,8 +113,10 @@ UNIVERSE = [
     "DOGE/USDT", "ADA/USDT", "AVAX/USDT", "LINK/USDT", "TON/USDT",
 ]
 # 24h volume a coin needs on the exchange; skipped on testnet. Binance.US
-# trades ~1% of binance.com's volume: $500k keeps BTC, ETH, SOL and XRP.
-UNIVERSE_MIN_QUOTE_VOLUME_USD = {"binance": 20_000_000, "binanceus": 500_000}[EXCHANGE]
+# trades ~1% of binance.com's volume: $100k keeps BTC, ETH, SOL, XRP, ADA and
+# DOGE (2026-12-14). Alt trades are $6–8, a sliver of $100k a day; the cost of
+# thinner books is gaps — a stop-limit can fill well under its trigger.
+UNIVERSE_MIN_QUOTE_VOLUME_USD = {"binance": 20_000_000, "binanceus": 100_000}[EXCHANGE]
 
 # Per-cycle selection (coin_selection.py): each cycle analyses the anchors
 # (SYMBOLS), every open position, and the top CYCLE_TOP_N universe coins by

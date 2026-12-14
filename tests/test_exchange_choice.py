@@ -51,7 +51,7 @@ class Settings(unittest.TestCase):
         self.assertEqual((config.EXCHANGE, config.EXCHANGE_NAME), ("binanceus", "Binance.US"))
         self.assertFalse(config.BINANCE_COM_DATA)
         self.assertFalse(config.TESTNET_AVAILABLE)
-        self.assertEqual(config.UNIVERSE_MIN_QUOTE_VOLUME_USD, 500_000)
+        self.assertEqual(config.UNIVERSE_MIN_QUOTE_VOLUME_USD, 100_000)
 
     def test_binance_com_settings(self):
         c = self.load(EXCHANGE="Binance ")

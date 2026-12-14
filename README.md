@@ -349,7 +349,7 @@ The bot creates its tables from `postgres_schema.sql` on every start. It's idemp
 The bot is set up for Binance.US (`EXCHANGE=binanceus`, the default). The original project traded on binance.com, which, like its testnet, refuses connections from the US. Compared with binance.com:
 
 - **No testnet.** [Paper trading](#paper-trading), the default, stands in for it: a simulated account on real Binance.US prices.
-- **Fewer coins.** Binance.US trades about 1% of binance.com's volume, so a coin needs $500k of 24h volume to be traded (binance.com: $20M). Today that keeps BTC, ETH, SOL and XRP; `/universe` shows what was dropped and why. The volumes are checked at every start, so coins come back if they pick up.
+- **Fewer coins.** Binance.US trades about 1% of binance.com's volume, so a coin needs $100k of 24h volume to be traded (binance.com: $20M). Today that keeps BTC, ETH, SOL, XRP, ADA and DOGE; `/universe` shows what was dropped and why. The volumes are checked at every start, so coins come back if they pick up.
 - **No futures data.** Funding rates, open interest, long/short ratios and liquidations come from binance.com futures, so the analysis shows them as N/A, as it does binance.com's whale and exchange-flow reads.
 - **The ML model is trained on Binance.US.** A model trained on binance.com gives no signal here: its volume features learned volumes about 100 times higher. On its first cycle the bot retrains on Binance.US history, which took 18 minutes on 8 cores in testing. A test run (December 2026), trained on 3 years ending 3 months ago and backtested on the 3 months it never saw: 6 trades, 5 wins, +0.33%, 0.14% maximum drawdown. With its signals lagged 24 hours, the same backtest loses (2 wins in 7, −0.36%), so the harness isn't leaking. Six trades is far too few to show an edge; treat it as a check that the pipeline works on Binance.US, not as evidence it makes money. Its 89% cross-validation accuracy means little: 87% of the labels are "hold".
 - **Fees.** Check your Binance.US fee tier and set `DECISION_COST_PCT` (fee plus slippage per side, in %), so trade results are measured net of what you really pay.
@@ -417,7 +417,7 @@ These are code settings: change them in `config.py` and restart the bot.
 | `CYCLE_TOP_N` | 3 | Universe coins added each cycle by momentum rank. Each analysed coin costs 3 Claude calls |
 | `MAX_OPEN_POSITIONS` | 4 | Coins the bot may hold at once. Counts coins the bot bought and still holds, BTC and ETH included |
 | `ASSET_CONFIG` / `DEFAULT_ASSET_LIMITS` | BTC $6–15 / 60%, ETH $6–10 / 25%, others $6–8 / 15% | Per-coin trade size and max share of the portfolio |
-| `UNIVERSE_MIN_QUOTE_VOLUME_USD` | $500k ($20M on binance.com) | Minimum 24h volume to stay in the universe (skipped on testnet) |
+| `UNIVERSE_MIN_QUOTE_VOLUME_USD` | $100k ($20M on binance.com) | Minimum 24h volume to stay in the universe (skipped on testnet) |
 | `ANALYSIS_INTERVAL_HOURS` | 4 | Time between cycles |
 | `FLASH_CRASH_CONFIRM_SEC` / `EMERGENCY_MIN_GAP_MIN` | 60 s / 60 min | A 2%-in-5-minutes drop must hold this long to wake an emergency analysis, and emergency analyses are at least this far apart |
 | `TAKE_PROFIT_PCT` | 1.5 | The bot sells a position this % above its average entry |
@@ -495,7 +495,7 @@ Values outside a setting's range are refused with the reason. Changes apply stra
 
 ### Choosing which coins it trades
 
-- **Add or remove a coin:** edit `UNIVERSE` in `config.py` and restart. At startup each coin is checked (USDT pair listed and trading, not a stablecoin/wrapped/leveraged token, exchange minimum within its max trade, ≥ $500k daily volume on Binance.US). Failures are dropped with a reason in the start message and `/universe`.
+- **Add or remove a coin:** edit `UNIVERSE` in `config.py` and restart. At startup each coin is checked (USDT pair listed and trading, not a stablecoin/wrapped/leveraged token, exchange minimum within its max trade, ≥ $100k daily volume on Binance.US). Failures are dropped with a reason in the start message and `/universe`.
 - **Change its limits:** add an `ASSET_CONFIG` entry for it, or use `/risk COIN max_trade` / `max_alloc`.
 - **A coin you remove while it's still held** keeps its stop on the exchange and its take-profit check; the bot just stops buying it.
 - Universe coins can't be spec-traded, and spec coins can't be in the universe: a core sell cancels a coin's open orders, which would remove a spec stop.
