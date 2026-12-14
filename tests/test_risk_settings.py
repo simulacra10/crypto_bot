@@ -24,7 +24,7 @@ ETH = "ETH/USDT"
 
 
 class RiskSettingsCase(unittest.TestCase):
-    """Fresh overrides per test; persistence goes to a dict, not MySQL."""
+    """Fresh overrides per test; persistence goes to a dict, not the database."""
 
     def setUp(self):
         self.store = {}

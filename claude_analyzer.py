@@ -36,7 +36,7 @@ _current_cycle_id: str = ""   # set per analysis cycle for log grouping
 
 def _call_claude(agent_name: str, system: str, prompt: str,
                  max_tokens: int = 300, defaults: dict = None) -> dict:
-    """Call Claude API with full logging to MySQL."""
+    """Call Claude API with full logging to the database."""
     import time as _time
     import uuid
 
@@ -443,7 +443,7 @@ def _parse_json(raw: str, defaults: dict) -> dict:
 
 
 def _build_context_sections(symbol: str | None = None) -> str:
-    """Load lessons and this coin's recent decision history from MySQL."""
+    """Load lessons and this coin's recent decision history from the database."""
     sections = []
 
     lessons = db.get_active_lessons(5)

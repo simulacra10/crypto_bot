@@ -22,10 +22,10 @@ def header(title: str):
 
 
 def test_database():
-    header("1/6  MYSQL CONNECTION")
+    header("1/6  DATABASE CONNECTION")
     import database as db
     db.init()
-    print("  ✅ MySQL connected\n")
+    print("  ✅ PostgreSQL connected\n")
 
     lessons = db.get_active_lessons(5)
     print(f"  Active lessons: {len(lessons)}")
@@ -144,7 +144,7 @@ def test_logging(decision, snap):
                  data={"action": decision["action"],
                        "price": snap["price"],
                        "confidence": decision["confidence"]})
-    print("  ✅ Event logged to MySQL\n")
+    print("  ✅ Event logged to the database\n")
 
 
 def main():
@@ -153,7 +153,7 @@ def main():
     print("🤖" * 30)
 
     try:
-        # 1. MySQL
+        # 1. Database
         test_database()
 
         # 2. Binance + market data

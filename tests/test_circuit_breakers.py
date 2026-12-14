@@ -1,7 +1,7 @@
 """
 Circuit-breaker verification (PRINCIPLES gate: unverified machinery is
 broken machinery). Exercises every breaker in main._check_circuit_breakers
-with synthetic portfolio values and stubbed I/O — no Telegram, no MySQL
+with synthetic portfolio values and stubbed I/O — no Telegram, no database
 writes, no exchange.
 
 Run on the VPS (the venv has all deps):

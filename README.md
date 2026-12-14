@@ -7,7 +7,7 @@ An **open-source AI cryptocurrency trading bot** built with **Claude AI (Anthrop
 [![Python](https://img.shields.io/badge/Python-3.12-blue?logo=python)](https://python.org)
 [![Claude AI](https://img.shields.io/badge/Claude-Fable%205%20%2B%20Haiku-orange?logo=anthropic)](https://anthropic.com)
 [![Binance](https://img.shields.io/badge/Binance-Spot%20API-yellow?logo=binance)](https://binance.com)
-[![MySQL](https://img.shields.io/badge/MySQL-8.0-blue?logo=mysql)](https://mysql.com)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-blue?logo=postgresql)](https://www.postgresql.org)
 [![Next.js](https://img.shields.io/badge/Next.js-16-black?logo=next.js)](https://nextjs.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
@@ -104,7 +104,7 @@ An **open-source AI cryptocurrency trading bot** built with **Claude AI (Anthrop
 │                    VPS (Ubuntu 24.04)                │
 │                                                     │
 │  ┌──────────────┐    ┌──────────────┐   ┌────────┐ │
-│  │  Trading Bot  │───▶│    MySQL     │◀──│  API   │ │
+│  │  Trading Bot  │───▶│  PostgreSQL  │◀──│  API   │ │
 │  │  (main.py)    │    │  (8 tables)  │   │ Server │ │
 │  └──────┬───────┘    └──────────────┘   │ :8100  │ │
 │         │                                └───┬────┘ │
@@ -137,7 +137,7 @@ An **open-source AI cryptocurrency trading bot** built with **Claude AI (Anthrop
 | **Feature Selection** | Boruta-SHAP (with scikit-learn fallback) |
 | **Trading** | Binance Spot API via CCXT |
 | **Real-Time Data** | Binance WebSocket (websockets library) |
-| **Database** | MySQL 8.0 (pymysql) |
+| **Database** | PostgreSQL 17 (psycopg 3) |
 | **API Server** | FastAPI + Uvicorn |
 | **Dashboard** | Next.js 16, React 19, Tailwind CSS 4, Recharts, TradingView Lightweight Charts |
 | **Bot Control** | python-telegram-bot (Telegram Bot API) |
@@ -167,7 +167,7 @@ Synthesizes both assessments + ML prediction + portfolio state + past lessons. H
 - Defaults to HOLD when signals conflict
 - Rejects trades with R:R < 1.0
 
-All Claude API calls are **logged** to MySQL with full prompt + response for audit transparency.
+All Claude API calls are **logged** to the database with full prompt + response for audit transparency.
 
 ---
 
@@ -276,7 +276,7 @@ Dashboard repo: [crypto_bot_dashboard](https://github.com/dineshstack/crypto_bot
 
 ### Prerequisites
 - Ubuntu 24.04 LTS VPS (8 CPU, 32GB RAM recommended)
-- MySQL 8.0
+- PostgreSQL (15 or newer)
 - Python 3.12
 - Node.js 22+ (for dashboard)
 
@@ -289,13 +289,23 @@ bash deploy/install.sh
 
 The install script handles: Python venv, pip dependencies, systemd services, logrotate, directory structure.
 
-### MySQL Setup
+### PostgreSQL Setup
 ```bash
-sudo mysql -e "CREATE DATABASE crypto_bot;"
-sudo mysql -e "CREATE USER 'crypto_bot'@'localhost' IDENTIFIED BY 'YOUR_PASSWORD';"
-sudo mysql -e "GRANT ALL ON crypto_bot.* TO 'crypto_bot'@'localhost';"
-sudo mysql crypto_bot < mysql_schema.sql
+sudo apt install -y postgresql
+sudo -u postgres psql -c "CREATE USER crypto_bot WITH PASSWORD 'YOUR_PASSWORD';"
+sudo -u postgres psql -c "CREATE DATABASE crypto_bot OWNER crypto_bot;"
 ```
+The bot creates its tables on startup from `postgres_schema.sql` (idempotent — new tables and indexes land on the next restart).
+
+### Moving from MySQL
+The bot used MySQL until December 2026. To bring the history across (trades, lessons, and the saved state: halts, positions, the spec sleeve, `/risk` settings):
+```bash
+sudo systemctl stop crypto-bot crypto-bot-api        # nothing may write during the copy
+venv/bin/python migrate_mysql_to_postgres.py --check  # row counts, writes nothing
+venv/bin/python migrate_mysql_to_postgres.py          # copy (all or nothing, ids kept)
+sudo systemctl start crypto-bot crypto-bot-api
+```
+It reads the old `MYSQL_*` settings and the new `PG_*` / `DATABASE_URL` from `.env`, and refuses to write into tables that already have rows (`--replace` empties them first, for a re-run).
 
 ### Train ML Model
 ```bash
@@ -321,9 +331,9 @@ BINANCE_SECRET=your_secret
 TELEGRAM_BOT_TOKEN=your_token
 TELEGRAM_CHAT_ID=your_chat_id
 
-# MySQL
-MYSQL_HOST=127.0.0.1
-MYSQL_PASSWORD=your_password
+# PostgreSQL (or one DATABASE_URL=postgresql://user:pass@host:5432/crypto_bot)
+PG_HOST=127.0.0.1
+PG_PASSWORD=your_password
 
 # API (for dashboard)
 API_SECRET_KEY=generate_with_openssl_rand_hex_32
@@ -354,7 +364,7 @@ crypto_bot/
 ├── market_data.py          # Technical indicators + derivatives + F&G trend
 ├── executor.py             # Trade execution with risk-managed sizing
 ├── risk_manager.py         # Quarter-Kelly + ATR stops + RL adjustment
-├── database.py             # MySQL data layer
+├── database.py             # PostgreSQL data layer
 ├── api_server.py           # FastAPI REST API (20+ endpoints)
 ├── ws_stream.py            # WebSocket real-time data + anomaly detection
 ├── multi_asset.py          # ETH/USDT support
@@ -376,7 +386,8 @@ crypto_bot/
 ├── coin_researcher.py      # New coin research + scoring
 ├── backtester.py           # Historical backtesting framework
 ├── config.py               # All configuration + thresholds
-├── mysql_schema.sql        # Database schema (12 tables)
+├── postgres_schema.sql     # Database schema (14 tables, applied on startup)
+├── migrate_mysql_to_postgres.py  # One-off copy from the old MySQL database
 ├── requirements.txt        # Python dependencies
 ├── deploy/
 │   ├── install.sh          # Full deployment script

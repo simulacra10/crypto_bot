@@ -3,7 +3,7 @@
     to fall back to the base size and the $6 floor, so a losing record kept
     buying. Below the evidence threshold the base size is still used.
 (b) Telegram auth checks the person, not just the chat.
-(c) Each thread gets its own MySQL connection (analysis/execution now run in
+(c) Each thread gets its own database connection (analysis/execution now run in
     worker threads via asyncio.to_thread).
 
 Run on the VPS:
@@ -111,8 +111,8 @@ class TelegramAuth(unittest.TestCase):
 
 class PerThreadDbConnection(unittest.TestCase):
     def test_each_thread_gets_its_own_connection(self):
-        with mock.patch.object(database.pymysql, "connect",
-                               side_effect=lambda **kw: mock.MagicMock(open=True)):
+        with mock.patch.object(database, "_connect",
+                               side_effect=lambda: mock.MagicMock(closed=False, broken=False)):
             database._local = threading.local()
             conns = {}
 

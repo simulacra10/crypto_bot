@@ -199,20 +199,12 @@ class LowPricedCoins(unittest.TestCase):
         self.assertAlmostEqual(snap["price"], rows[-1][4], places=5)
         self.assertEqual(multi_asset._px(97123.456), 97123.5)   # BTC-sized: unaffected in practice
 
-    def test_price_columns_are_widened_once(self):
-        executed = []
-
-        def fake_execute(sql, params=None, fetch=None):
-            executed.append(sql)
-            if "information_schema" in sql:
-                return {"scale": 2 if params[1] == "price" and params[0] == "trades" else 10}
-            return None
-
-        with mock.patch.object(database, "_execute", side_effect=fake_execute):
-            database._widen_price_columns()
-        alters = [s for s in executed if s.startswith("ALTER")]
-        self.assertEqual(alters, ["ALTER TABLE trades MODIFY price DECIMAL(24,10) NOT NULL DEFAULT 0"])
-
+    def test_price_columns_are_wide_in_the_schema(self):
+        import os
+        ddl = open(os.path.join(os.path.dirname(database.__file__), "postgres_schema.sql")).read()
+        for col in ("price            NUMERIC(24,10)", "price_after_4h   NUMERIC(24,10)",
+                    "price       NUMERIC(24,10)"):
+            self.assertIn(col, ddl)
 
 if __name__ == "__main__":
     unittest.main()

@@ -797,7 +797,7 @@ def get_backtests(
 @app.on_event("startup")
 def startup():
     db.init()
-    logger.info("API server started — MySQL connected")
+    logger.info("API server started — database connected")
 
 
 if __name__ == "__main__":

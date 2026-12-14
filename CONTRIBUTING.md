@@ -36,7 +36,7 @@ cp .env.example .env        # fill in your own keys — never commit real keys
 ```
 
 - Keep `TESTNET=true` while developing. Never test against real funds.
-- MySQL is required (see the README's MySQL setup). A local instance is fine.
+- PostgreSQL is required (see the README's PostgreSQL setup). A local instance is fine. To run the database tests against it, set `TEST_DATABASE_URL` to a database they may wipe.
 - The bot is controlled via Telegram; `python3 main.py` starts it, then send `/start`.
 
 **Dashboard (Next.js 16)**

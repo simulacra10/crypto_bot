@@ -1,4 +1,5 @@
 import os
+from urllib.parse import quote
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -16,7 +17,18 @@ TELEGRAM_ALLOWED_USER_IDS = {
     u.strip() for u in os.getenv("TELEGRAM_ALLOWED_USER_IDS", "").split(",") if u.strip()
 }
 
-# MySQL (local on VPS — replaces Supabase)
+# PostgreSQL. DATABASE_URL wins; otherwise it's built from the PG_* parts.
+PG_HOST     = os.getenv("PG_HOST", "127.0.0.1")
+PG_PORT     = int(os.getenv("PG_PORT", "5432"))
+PG_USER     = os.getenv("PG_USER", "crypto_bot")
+PG_PASSWORD = os.getenv("PG_PASSWORD", "")
+PG_DATABASE = os.getenv("PG_DATABASE", "crypto_bot")
+DATABASE_URL = os.getenv("DATABASE_URL") or (
+    f"postgresql://{quote(PG_USER, safe='')}:{quote(PG_PASSWORD, safe='')}"
+    f"@{PG_HOST}:{PG_PORT}/{PG_DATABASE}"
+)
+
+# The old MySQL database — read only by migrate_mysql_to_postgres.py
 MYSQL_HOST     = os.getenv("MYSQL_HOST", "127.0.0.1")
 MYSQL_PORT     = int(os.getenv("MYSQL_PORT", "3306"))
 MYSQL_USER     = os.getenv("MYSQL_USER", "crypto_bot")

@@ -5,7 +5,7 @@ Claude (Haiku) analyses market data + world news every 4h and decides:
   buy / hold / sell  →  Python executes with hard safety limits.
 
 Features:
-  - MySQL persistent storage (trades, snapshots, lessons, reviews, research)
+  - PostgreSQL persistent storage (trades, snapshots, lessons, reviews, research)
   - World news context: crypto, macro, gold headlines injected every cycle
   - Self-correction: evaluates past trades, generates lessons for future cycles
   - Historical context: last 5 decisions injected into Claude's prompt
@@ -2396,7 +2396,6 @@ def main():
         k for k in (
             "ANTHROPIC_API_KEY", "BINANCE_API_KEY", "BINANCE_SECRET",
             "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID",
-            "MYSQL_PASSWORD",
         )
         if not getattr(config, k, None)
     ]

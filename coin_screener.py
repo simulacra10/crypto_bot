@@ -95,10 +95,33 @@ def _classify_tier(market_cap: float) -> str:
     return "tier3"
 
 
+def _save_screening(r: dict) -> None:
+    """Upsert one coin's screening row (one per coin per day)."""
+    db._execute(
+        """INSERT INTO coin_screenings
+           (scan_date, coin_id, symbol, name, price_usd, market_cap, volume_24h,
+            change_24h_pct, change_7d_pct, change_30d_pct, momentum_score,
+            risk_tier, category, sparkline_7d)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+           ON CONFLICT (scan_date, coin_id) DO UPDATE SET
+             price_usd=EXCLUDED.price_usd, market_cap=EXCLUDED.market_cap,
+             volume_24h=EXCLUDED.volume_24h, change_24h_pct=EXCLUDED.change_24h_pct,
+             change_7d_pct=EXCLUDED.change_7d_pct, change_30d_pct=EXCLUDED.change_30d_pct,
+             momentum_score=EXCLUDED.momentum_score, sparkline_7d=EXCLUDED.sparkline_7d""",
+        (
+            r["scan_date"], r["coin_id"], r["symbol"], r["name"],
+            r["price_usd"], r["market_cap"], r["volume_24h"],
+            r["change_24h_pct"], r["change_7d_pct"], r["change_30d_pct"],
+            r["momentum_score"], r["risk_tier"], r["category"],
+            json.dumps(r["sparkline_7d"]),
+        ),
+    )
+
+
 def run_screening(limit: int = 50) -> list[dict]:
     """
     Run a full coin screening. Fetches top N coins, scores them,
-    stores results in MySQL, and returns the ranked list.
+    stores results in the database, and returns the ranked list.
     """
     coins = _fetch_top_coins(limit)
     if not coins:
@@ -136,28 +159,10 @@ def run_screening(limit: int = 50) -> list[dict]:
         }
         results.append(row)
 
-    # Store in MySQL (upsert by date + coin_id)
+    # Store in the database (upsert by date + coin_id)
     for r in results:
         try:
-            db._execute(
-                """INSERT INTO coin_screenings
-                   (scan_date, coin_id, symbol, name, price_usd, market_cap, volume_24h,
-                    change_24h_pct, change_7d_pct, change_30d_pct, momentum_score,
-                    risk_tier, category, sparkline_7d)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                   ON DUPLICATE KEY UPDATE
-                     price_usd=VALUES(price_usd), market_cap=VALUES(market_cap),
-                     volume_24h=VALUES(volume_24h), change_24h_pct=VALUES(change_24h_pct),
-                     change_7d_pct=VALUES(change_7d_pct), change_30d_pct=VALUES(change_30d_pct),
-                     momentum_score=VALUES(momentum_score), sparkline_7d=VALUES(sparkline_7d)""",
-                (
-                    r["scan_date"], r["coin_id"], r["symbol"], r["name"],
-                    r["price_usd"], r["market_cap"], r["volume_24h"],
-                    r["change_24h_pct"], r["change_7d_pct"], r["change_30d_pct"],
-                    r["momentum_score"], r["risk_tier"], r["category"],
-                    json.dumps(r["sparkline_7d"]),
-                ),
-            )
+            _save_screening(r)
         except Exception as exc:
             logger.debug("Screening insert failed for %s: %s", r["symbol"], exc)
 
@@ -172,7 +177,7 @@ def run_screening(limit: int = 50) -> list[dict]:
 
 
 def get_latest_screening() -> list[dict]:
-    """Get the most recent screening results from MySQL."""
+    """Get the most recent screening results from the database."""
     rows = db._execute(
         """SELECT * FROM coin_screenings
            WHERE scan_date = (SELECT MAX(scan_date) FROM coin_screenings)
