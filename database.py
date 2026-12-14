@@ -97,6 +97,29 @@ def _migrate_lessons():
                 logger.warning("DB migration failed for lessons.%s: %s", col, exc)
 
 
+# Prices were DECIMAL(16,2): fine for BTC, but a $0.12 coin's entry and
+# 4h-outcome prices became 0.12 → 0.12, so outcomes, P&L and Kelly were
+# garbage for any coin under a few dollars.
+_WIDE_PRICE = "DECIMAL(24,10)"
+_PRICE_COLUMNS = [("trades", "price", "NOT NULL DEFAULT 0"),
+                  ("trades", "price_after_4h", "NULL"),
+                  ("portfolio_snapshots", "price", "NOT NULL DEFAULT 0")]
+
+
+def _widen_price_columns():
+    for table, col, extra in _PRICE_COLUMNS:
+        try:
+            row = _execute(
+                "SELECT NUMERIC_SCALE AS scale FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND COLUMN_NAME = %s",
+                (table, col), fetch="one")
+            if row and row.get("scale") is not None and int(row["scale"]) < 10:
+                _execute(f"ALTER TABLE {table} MODIFY {col} {_WIDE_PRICE} {extra}")
+                logger.info("DB migration: widened %s.%s to %s", table, col, _WIDE_PRICE)
+        except Exception as exc:
+            logger.warning("DB migration failed for %s.%s: %s", table, col, exc)
+
+
 def _ensure_state_table():
     """Durable key-value state (halt flags etc.) that must survive restarts."""
     _execute(
@@ -117,6 +140,7 @@ def init():
                      config.MYSQL_USER, config.MYSQL_HOST, config.MYSQL_DATABASE)
         _migrate_lessons()
         _ensure_state_table()
+        _widen_price_columns()
     except Exception as exc:
         logger.error("MySQL connection failed: %s", exc)
         raise

@@ -64,6 +64,21 @@ ASSET_CONFIG = {
     },
 }
 
+# Full names for prompts and news filtering (a headline says "Solana", not
+# "SOL"). A coin missing here is still traded; its ticker stands in.
+COIN_NAMES = {
+    "BTC": "Bitcoin", "ETH": "Ethereum", "SOL": "Solana", "XRP": "XRP",
+    "BNB": "BNB", "DOGE": "Dogecoin", "ADA": "Cardano", "AVAX": "Avalanche",
+    "LINK": "Chainlink", "TON": "Toncoin", "TRX": "Tron", "DOT": "Polkadot",
+    "LTC": "Litecoin", "BCH": "Bitcoin Cash", "NEAR": "NEAR Protocol",
+    "SUI": "Sui", "APT": "Aptos", "UNI": "Uniswap", "ATOM": "Cosmos",
+}
+
+
+def coin_name(base: str) -> str:
+    return COIN_NAMES.get(base.upper(), base.upper())
+
+
 # Trading safety limits — code enforces these, Claude just suggests
 BASE_TRADE_USD     = 5.0    # Claude's default suggestion
 # Once at least this many trades have an evaluated outcome, a Kelly fraction

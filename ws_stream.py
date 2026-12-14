@@ -176,7 +176,7 @@ def get_ws_context(symbol: str = "btcusdt") -> str:
     label = symbol.replace("usdt", "").upper()
     s = get_realtime_state(symbol)
     lines = [f"REAL-TIME STREAM — {label} (WebSocket, sub-second):"]
-    lines.append(f"  Live price:    ${s['price']:,.2f}")
+    lines.append(f"  Live price:    ${s['price']:,.6g}")
     lines.append(f"  5m change:     {s['price_change_5m_pct']:+.2f}%")
     lines.append(f"  Buy pressure:  {s['buy_pressure_pct']:.0f}% (1m window)")
 

@@ -25,6 +25,12 @@ logger = logging.getLogger(__name__)
 BINANCE_FUTURES_BASE = "https://fapi.binance.com"
 
 
+def _px(x) -> float:
+    """Price-like value to 6 significant figures. round(x, 2) turned a $0.12
+    coin's bands, SMAs and ATR into identical 0.12s; BTC is unaffected."""
+    return float(f"{float(x):.6g}")
+
+
 def get_asset_snapshot(exchange: ccxt.binance, symbol: str) -> dict:
     """
     Build a market snapshot for any supported symbol.
@@ -75,28 +81,28 @@ def get_asset_snapshot(exchange: ccxt.binance, symbol: str) -> dict:
     snap = {
         "symbol": symbol,
         "base": asset_cfg.get("base", symbol.split("/")[0]),
-        "price": round(price, 2),
+        "price": _px(price),
         "change_24h_pct": round((price / close.iloc[-24] - 1) * 100, 2),
         "change_7d_pct": round((price / close.iloc[0] - 1) * 100, 2),
-        "volume_24h_btc": round(volume.iloc[-24:].sum(), 2),
+        "volume_24h_btc": round(float(volume.iloc[-24:].sum()), 2),   # in the BASE coin,
         "rsi": round(rsi.iloc[-1], 1),
-        "sma20": round(sma20.iloc[-1], 2),
-        "sma50": round(sma50.iloc[-1], 2),
-        "bb_upper": round(bb.bollinger_hband().iloc[-1], 2),
-        "bb_lower": round(bb.bollinger_lband().iloc[-1], 2),
+        "sma20": _px(sma20.iloc[-1]),
+        "sma50": _px(sma50.iloc[-1]),
+        "bb_upper": _px(bb.bollinger_hband().iloc[-1]),
+        "bb_lower": _px(bb.bollinger_lband().iloc[-1]),
         "vs_sma20_pct": round((price / sma20.iloc[-1] - 1) * 100, 2),
         "vs_sma50_pct": round((price / sma50.iloc[-1] - 1) * 100, 2),
-        "macd": round(macd_ind.macd().iloc[-1], 2),
-        "macd_signal": round(macd_ind.macd_signal().iloc[-1], 2),
-        "macd_histogram": round(macd_hist, 2),
+        "macd": _px(macd_ind.macd().iloc[-1]),
+        "macd_signal": _px(macd_ind.macd_signal().iloc[-1]),
+        "macd_histogram": _px(macd_hist),
         "macd_trend": macd_trend,
         "macd_momentum": macd_momentum,
         "stoch_rsi_k": round(stoch_rsi.stochrsi_k().iloc[-1], 1),
         "stoch_rsi_d": round(stoch_rsi.stochrsi_d().iloc[-1], 1),
-        "atr": round(atr.average_true_range().iloc[-1], 2),
+        "atr": _px(atr.average_true_range().iloc[-1]),
         "atr_pct": round(atr.average_true_range().iloc[-1] / price * 100, 2),
         "obv_slope": "rising" if obv.on_balance_volume().iloc[-1] > obv.on_balance_volume().iloc[-5] else "falling",
-        "vwap": round(vwap.volume_weighted_average_price().iloc[-1], 2),
+        "vwap": _px(vwap.volume_weighted_average_price().iloc[-1]),
         "vs_vwap_pct": round((price / vwap.volume_weighted_average_price().iloc[-1] - 1) * 100, 2),
         "ichimoku_signal": ichimoku_signal,
         "funding_rate": deriv["funding_rate"],

@@ -16,7 +16,6 @@ from concurrent.futures import ThreadPoolExecutor
 
 import anthropic
 import config
-import risk_settings
 import database as db
 import news_fetcher
 import social_sentiment
@@ -80,7 +79,7 @@ def _call_claude(agent_name: str, system: str, prompt: str,
 
 # ── Agent 1: Market Analyst ───────────────────────────────────────────────────
 
-_MARKET_SYSTEM = """You are a Bitcoin technical and derivatives analyst.
+_MARKET_SYSTEM = """You are a technical and derivatives analyst covering {COIN}.
 Analyse the market data and output a JSON assessment. Focus ONLY on technicals and derivatives — ignore news.
 
 INDICATOR RULES:
@@ -114,22 +113,24 @@ OUTPUT — valid JSON only:
 }"""
 
 
-def _run_market_agent(snapshot: dict, ws_context: str = "") -> dict:
+def _run_market_agent(snapshot: dict, ws_context: str = "", coin: dict | None = None) -> dict:
     """Agent 1: Analyse technicals + derivatives + real-time stream."""
+    coin = coin or _coin(snapshot.get("symbol"))
+    base = coin["base"]
     fr = snapshot.get("funding_rate")
     fr_str = f"{fr}%" if fr is not None else "N/A"
     fr_ann = snapshot.get("funding_rate_annual")
     fr_ann_str = f"{fr_ann}% APR" if fr_ann is not None else ""
     oi_btc = snapshot.get("open_interest_btc")
     oi_usd = snapshot.get("open_interest_usd")
-    oi_str = f"{oi_btc:,.0f} BTC (${oi_usd/1e9:.1f}B)" if oi_btc and oi_usd else "N/A"
+    oi_str = f"{oi_btc:,.0f} {base} (${oi_usd/1e6:,.0f}M)" if oi_btc and oi_usd else "N/A (no Binance futures market)"
     ls_ratio = snapshot.get("long_short_ratio")
     ls_str = f"{ls_ratio}" if ls_ratio else "N/A"
     long_pct = snapshot.get("long_pct")
     short_pct = snapshot.get("short_pct")
     ls_detail = f"({long_pct}% long / {short_pct}% short)" if long_pct else ""
 
-    prompt = f"""Analyse this BTC market data:
+    prompt = f"""Analyse this {base} ({coin['name']}) market data:
 
 PRICE & TREND
   Price:      ${snapshot["price"]:,}
@@ -149,7 +150,7 @@ VOLATILITY & VOLUME
   ATR(14):    ${snapshot.get("atr", 0):,} ({snapshot.get("atr_pct", 0)}% volatility)
   VWAP:       ${snapshot.get("vwap", 0):,} (price {snapshot.get("vs_vwap_pct", 0):+.1f}% vs VWAP)
   OBV:        {snapshot.get("obv_slope", "N/A")}
-  Volume 24h: {snapshot["volume_24h_btc"]} BTC
+  Volume 24h: {snapshot["volume_24h_btc"]:,} {base}
 
 DERIVATIVES
   Funding Rate:  {fr_str} {fr_ann_str}
@@ -168,7 +169,8 @@ TIMEFRAME CONSENSUS (1h / 4h / 1d regimes from resampled data):
     if ws_context:
         prompt += f"\n\n{ws_context}"
 
-    return _call_claude("market", _MARKET_SYSTEM, prompt, max_tokens=400, defaults={
+    system = _MARKET_SYSTEM.replace("{COIN}", f"{coin['name']} ({base})")
+    return _call_claude("market", system, prompt, max_tokens=400, defaults={
         "trend": "neutral", "strength": "moderate", "volatility": "moderate",
         "derivatives_bias": "neutral", "key_signals": [], "risk_level": "medium",
         "summary": "Unable to assess market",
@@ -177,7 +179,7 @@ TIMEFRAME CONSENSUS (1h / 4h / 1d regimes from resampled data):
 
 # ── Agent 2: Sentiment Analyst ────────────────────────────────────────────────
 
-_SENTIMENT_SYSTEM = """You are a Bitcoin sentiment and macro analyst.
+_SENTIMENT_SYSTEM = """You are a sentiment and macro analyst covering {COIN}.
 Analyse news headlines, social media sentiment, on-chain network data, and cross-asset macro context.
 Focus ONLY on sentiment and macro context — ignore price technicals.
 
@@ -223,7 +225,7 @@ ON-CHAIN MACRO RULES (if provided):
 - MVRV-Z < 0 = historically undervalued — strong accumulation zone, increase exposure
 - Exchange net inflow = selling pressure building; net outflow = accumulation (bullish)
 
-OUTPUT — valid JSON only:
+{ALT_RULES}OUTPUT — valid JSON only:
 {
   "news_bias": "bullish" | "bearish" | "neutral",
   "social_bias": "bullish" | "bearish" | "neutral",
@@ -237,11 +239,30 @@ OUTPUT — valid JSON only:
 }"""
 
 
+_ALT_RULES = """ALT-COIN RULES (you are analysing {NAME}, not Bitcoin):
+- Sections under "BTC MARKET CONTEXT" (social, on-chain, options, whale, MVRV)
+  describe BITCOIN. Use them as the market regime — alts usually follow BTC's
+  direction with larger moves both ways — never as evidence about {BASE} itself.
+- {BASE}-specific news outweighs general crypto news. If there is none, say so
+  in the summary and lean on the regime; don't infer {BASE} news from BTC news.
+- onchain_bias, options_bias and social_bias therefore describe BTC's regime.
+
+"""
+
+
 def _run_sentiment_agent(news_section: str, social_section: str,
                          onchain_section: str, macro_section: str = "",
                          options_section: str = "",
-                         whale_section: str = "") -> dict:
-    """Agent 2: Analyse news + social + on-chain + macro + options + whale activity."""
+                         whale_section: str = "",
+                         coin: dict | None = None,
+                         coin_news: str = "") -> dict:
+    """Agent 2: Analyse news + social + on-chain + macro + options + whale activity.
+    For an alt, the BTC-only feeds go under a labelled BTC MARKET CONTEXT."""
+    coin = coin or _coin(None)
+    if not coin["is_btc"]:
+        return _run_alt_sentiment_agent(news_section, social_section, onchain_section,
+                                        macro_section, options_section, whale_section,
+                                        coin, coin_news)
     parts = []
     if news_section:
         parts.append(f"WORLD NEWS:\n{news_section}")
@@ -274,8 +295,30 @@ def _run_sentiment_agent(news_section: str, social_section: str,
         parts.append("WHALE ACTIVITY: No data available")
 
     prompt = "Analyse this BTC sentiment data:\n\n" + "\n\n".join(parts)
+    system = _SENTIMENT_SYSTEM.replace("{COIN}", "Bitcoin").replace("{ALT_RULES}", "")
+    return _sentiment_call(system, prompt)
 
-    return _call_claude("sentiment", _SENTIMENT_SYSTEM, prompt, max_tokens=500, defaults={
+
+def _run_alt_sentiment_agent(news_section, social_section, onchain_section, macro_section,
+                             options_section, whale_section, coin, coin_news) -> dict:
+    base, name = coin["base"], coin["name"]
+    parts = [coin_news or f"{base} ({name}) NEWS: none found",
+             f"GENERAL CRYPTO / WORLD NEWS:\n{news_section}" if news_section
+             else "GENERAL CRYPTO / WORLD NEWS: No recent headlines available",
+             macro_section.strip() or "CROSS-ASSET MACRO: No data available"]
+    btc = [x.strip() for x in (social_section, onchain_section, options_section, whale_section)
+           if x and x.strip()]
+    parts.append("═══ BTC MARKET CONTEXT (Bitcoin data — the regime alts trade in) ═══\n"
+                 + ("\n\n".join(btc) if btc else "No data available"))
+    prompt = f"Analyse the sentiment for {base} ({name}):\n\n" + "\n\n".join(parts)
+    rules = _ALT_RULES.replace("{NAME}", name).replace("{BASE}", base)
+    system = (_SENTIMENT_SYSTEM.replace("{COIN}", f"{name} ({base})")
+              .replace("{ALT_RULES}", rules))
+    return _sentiment_call(system, prompt)
+
+
+def _sentiment_call(system: str, prompt: str) -> dict:
+    return _call_claude("sentiment", system, prompt, max_tokens=500, defaults={
         "news_bias": "neutral", "social_bias": "neutral",
         "onchain_bias": "neutral", "overall_sentiment": "neutral",
         "confidence": 0.5, "key_factors": [],
@@ -285,13 +328,13 @@ def _run_sentiment_agent(news_section: str, social_section: str,
 
 # ── Agent 3: Decision Maker ──────────────────────────────────────────────────
 
-_DECISION_SYSTEM = """You are a conservative Bitcoin trading decision maker for a small $200 portfolio.
+_DECISION_SYSTEM = """You are a conservative trading decision maker for {NAME} ({BASE}) in a small $200 portfolio.
 You receive pre-analysed market assessment and sentiment assessment from specialist analysts.
 Your job: synthesise both into ONE trading decision.
 
 HARD RULES (non-negotiable):
-- Max trade size: $15 per action
-- Do NOT recommend buying if BTC allocation > 55% of portfolio
+- Max trade size: ${MAX_TRADE} per action
+- Do NOT recommend buying if {BASE} allocation > {ALLOC}% of portfolio
 - Do NOT recommend selling if RSI > 45 (avoid panic-selling uptrends)
 - Capital preservation > profit — when market and sentiment conflict, HOLD
 - Do not flip between buy and sell on consecutive cycles
@@ -299,8 +342,8 @@ HARD RULES (non-negotiable):
 - If derivatives show overleveraged longs (funding > 0.08%), do NOT buy
 
 DECISION FRAMEWORK:
-- BUY: market trend bullish + sentiment supports + low/medium risk + allocation < 55%
-- SELL: market trend bearish + sentiment confirms + portfolio has BTC to sell
+- BUY: market trend bullish + sentiment supports + low/medium risk + allocation < {ALLOC}%
+- SELL: market trend bearish + sentiment confirms + portfolio has {BASE} to sell
 - HOLD: any signal conflict, mixed sentiment, high risk, or unclear direction
 
 OUTPUT — valid JSON only:
@@ -316,10 +359,13 @@ OUTPUT — valid JSON only:
 
 def _run_decision_agent(market: dict, sentiment: dict,
                         portfolio: dict, price: float,
-                        context: str, ml_ctx: str = "") -> dict:
+                        context: str, ml_ctx: str = "", coin: dict | None = None) -> dict:
     """Agent 3: Final trade decision from market + sentiment + ML assessments."""
-    btc_val = portfolio["btc"] * price
-    total = portfolio["usdt"] + btc_val
+    coin = coin or _coin(None)
+    base, lim = coin["base"], coin["limits"]
+    btc_val = portfolio["btc"] * price          # this coin's holding ("btc" key is legacy)
+    # allocation is a share of EVERYTHING held — the same basis as the code's cap
+    total = portfolio.get("total_usd") or (portfolio["usdt"] + btc_val)
     alloc = round(btc_val / total * 100, 1) if total > 0 else 0
 
     ml_section = f"\n\n═══ {ml_ctx} ═══" if ml_ctx else ""
@@ -347,13 +393,16 @@ def _run_decision_agent(market: dict, sentiment: dict,
 
 ═══ PORTFOLIO ══════════════════════════════════════
   USDT:       ${portfolio["usdt"]:.2f}
-  BTC:        {portfolio["btc"]:.6f} BTC (≈${btc_val:.2f})
+  {base + ":":<11} {portfolio["btc"]:.8g} {base} (≈${btc_val:.2f})
   Total:      ${total:.2f}
-  BTC alloc:  {alloc}%
+  {base + " alloc:":<11} {alloc}%  (agent limit {coin["agent_alloc_pct"]}%)
 {context}
-Base DCA = $5. Suggest $2–$15 depending on opportunity quality."""
+Base size = ${max(lim["base_trade_usd"], lim["min_trade_usd"]):g}. Suggest ${lim["min_trade_usd"]:g}–${lim["max_trade_usd"]:g} depending on opportunity quality."""
 
-    return _call_claude("decision", _DECISION_SYSTEM, prompt, max_tokens=400, defaults={
+    system = (_DECISION_SYSTEM.replace("{NAME}", coin["name"]).replace("{BASE}", base)
+              .replace("{MAX_TRADE}", f"{lim['max_trade_usd']:g}")
+              .replace("{ALLOC}", str(coin["agent_alloc_pct"])))
+    return _call_claude("decision", system, prompt, max_tokens=400, defaults={
         "action": "hold", "trade_usd": 0, "confidence": 0.5,
         "risk": "high", "reason": "Unable to decide — defaulting to hold",
         "signals": [],
@@ -361,6 +410,17 @@ Base DCA = $5. Suggest $2–$15 depending on opportunity quality."""
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
+
+def _coin(symbol: str | None) -> dict:
+    """What the prompts need to know about the coin being analysed."""
+    symbol = symbol or config.SYMBOL
+    lim = config.asset_limits(symbol)
+    base = lim["base"]
+    return {"symbol": symbol, "base": base, "name": config.coin_name(base),
+            "is_btc": base == "BTC", "limits": lim,
+            # the agent's soft cap sits 5 points under the code's hard one
+            "agent_alloc_pct": max(5, round(lim["max_alloc_pct"] * 100) - 5)}
+
 
 def _parse_json(raw: str, defaults: dict) -> dict:
     """Parse JSON from Claude's response, stripping markdown fences if present."""
@@ -382,8 +442,8 @@ def _parse_json(raw: str, defaults: dict) -> dict:
     return defaults
 
 
-def _build_context_sections() -> str:
-    """Load lessons and recent decision history from MySQL."""
+def _build_context_sections(symbol: str | None = None) -> str:
+    """Load lessons and this coin's recent decision history from MySQL."""
     sections = []
 
     lessons = db.get_active_lessons(5)
@@ -391,7 +451,11 @@ def _build_context_sections() -> str:
         bullet = "\n".join(f"  - {l}" for l in lessons)
         sections.append(f"LESSONS FROM PAST MISTAKES (obey these):\n{bullet}")
 
-    history = db.get_recent_trades(5)
+    symbol = symbol or config.SYMBOL
+    # trades are shared across coins: a BTC "buy @$97,000" in an ETH prompt
+    # was noise. Rows from before per-coin trading have no symbol = BTC.
+    history = [h for h in db.get_recent_trades(30)
+               if ((h.get("market") or {}).get("symbol") or config.SYMBOL) == symbol][:5]
     if history:
         lines = []
         for h in reversed(history):
@@ -401,7 +465,7 @@ def _build_context_sections() -> str:
                 f"  {h['created_at'][:10]}  "
                 f"{h['action'].upper():4}  "
                 f"${d.get('trade_usd', 0):.0f}  "
-                f"@${h.get('price', 0):,}"
+                f"@${float(h.get('price') or 0):,.6g}"
                 f"{outcome}"
             )
         sections.append("RECENT DECISIONS (oldest→newest):\n" + "\n".join(lines))
@@ -426,9 +490,12 @@ def analyze(snapshot: dict, portfolio: dict, exchange=None) -> dict:
     _current_cycle_id = str(uuid.uuid4())[:8]
 
     price = snapshot["price"]
+    symbol = snapshot.get("symbol") or config.SYMBOL
+    coin = _coin(symbol)
 
     # Gather data for sentiment agent (these are fast fetches)
     news = news_fetcher.get_news_context()
+    coin_news = "" if coin["is_btc"] else news_fetcher.get_coin_news(coin["base"], coin["name"])
     news_sentiment_str = news_fetcher.get_market_sentiment_summary(news)
     logger.info("News sentiment: %s", news_sentiment_str)
 
@@ -473,17 +540,16 @@ def analyze(snapshot: dict, portfolio: dict, exchange=None) -> dict:
         logger.info("WebSocket [%s]: connected, live price $%.0f",
                      ws_symbol, ws_stream.get_realtime_price(ws_symbol))
 
-    context = _build_context_sections()
+    context = _build_context_sections(symbol)
 
-    # Active grid/DCA context
-    grid_ctx = grid_dca.get_grid_context()
+    # Active grid/DCA context — the grid only ever trades config.SYMBOL
+    grid_ctx = grid_dca.get_grid_context() if symbol == config.SYMBOL else ""
     if grid_ctx:
         context += f"\n\n{grid_ctx}"
 
     # ML prediction (fast — local inference, no API call)
     ml_ctx = ""
     ml_data = {}
-    symbol = snapshot.get("symbol") or config.SYMBOL
     if exchange and ml_signal.has_model_for(symbol):
         # Only the asset the model was trained on gets ML input. Other assets
         # get none: no prompt section, no gate flags, no 3x gate sizing.
@@ -506,10 +572,10 @@ def analyze(snapshot: dict, portfolio: dict, exchange=None) -> dict:
 
     # Run Agent 1 (Market) and Agent 2 (Sentiment) in PARALLEL
     with ThreadPoolExecutor(max_workers=2) as pool:
-        market_future = pool.submit(_run_market_agent, snapshot, ws_ctx)
+        market_future = pool.submit(_run_market_agent, snapshot, ws_ctx, coin)
         sentiment_future = pool.submit(
             _run_sentiment_agent, news, social_ctx, onchain_ctx,
-            macro_section, options_section, whale_section,
+            macro_section, options_section, whale_section, coin, coin_news,
         )
         market_assessment = market_future.result()
         sentiment_assessment = sentiment_future.result()
@@ -523,14 +589,16 @@ def analyze(snapshot: dict, portfolio: dict, exchange=None) -> dict:
     # Run Agent 3 (Decision) — needs all assessments
     decision = _run_decision_agent(
         market_assessment, sentiment_assessment, portfolio, price, context,
-        ml_ctx,
+        ml_ctx, coin,
     )
 
-    # Clamp trade size to safety limits
-    decision["trade_usd"] = max(
-        config.MIN_TRADE_USD,
-        min(risk_settings.get("max_trade"), float(decision.get("trade_usd", config.BASE_TRADE_USD))),
-    )
+    # Clamp the suggestion to this coin's limits (the executor enforces them too)
+    lim = coin["limits"]
+    try:
+        suggested = float(decision.get("trade_usd", lim["base_trade_usd"]))
+    except (TypeError, ValueError):
+        suggested = lim["base_trade_usd"]
+    decision["trade_usd"] = max(lim["min_trade_usd"], min(lim["max_trade_usd"], suggested))
     decision.setdefault("action", "hold")
     decision.setdefault("confidence", 0.5)
     decision.setdefault("risk", "low")
