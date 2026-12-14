@@ -10,6 +10,7 @@ idempotently by init().
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -97,12 +98,34 @@ def _db() -> psycopg.Connection:
     return conn
 
 
+@contextlib.contextmanager
+def atomic():
+    """Every statement this thread runs inside the block commits together,
+    or none does (the order journal: a fill is booked and its journal entry
+    deleted as one). Nested blocks join the outer one."""
+    if getattr(_local, "tx_depth", 0):
+        _local.tx_depth += 1
+        try:
+            yield
+        finally:
+            _local.tx_depth -= 1
+        return
+    conn = _db()
+    _local.tx_depth = 1
+    try:
+        with conn.transaction():
+            yield
+    finally:
+        _local.tx_depth = 0
+
+
 def _execute(sql: str, params: tuple = (), fetch: str = "none") -> list | dict | int | None:
     """
     Execute SQL and return results. fetch: 'none', 'one', 'all', or 'id'
     (an INSERT: appends RETURNING id and returns the new row's id).
     A connection the server dropped (restart, network) is replaced and the
-    statement retried once.
+    statement retried once — except inside atomic(), where a retry on a new
+    connection would escape the transaction.
     """
     if fetch == "id":
         sql = sql.rstrip().rstrip(";") + " RETURNING id"
@@ -120,7 +143,7 @@ def _execute(sql: str, params: tuple = (), fetch: str = "none") -> list | dict |
                     return row["id"] if row else None
                 return cur.rowcount
         except psycopg.OperationalError:
-            if attempt == 2 or not conn.broken:
+            if attempt == 2 or not conn.broken or getattr(_local, "tx_depth", 0):
                 raise
             logger.warning("Database connection lost — reconnecting")
             _local.conn = None
@@ -162,8 +185,16 @@ def get_state(key: str) -> str | None:
     return row["v"] if row else None
 
 
-def clear_state(key: str):
-    _execute("DELETE FROM bot_state WHERE k = %s", (key,))
+def clear_state(key: str) -> bool:
+    """Delete a key; True if it existed."""
+    return bool(_execute("DELETE FROM bot_state WHERE k = %s", (key,)))
+
+
+def list_state(prefix: str) -> dict[str, str]:
+    """Every bot_state row whose key starts with `prefix` (taken literally)."""
+    pattern = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    rows = _execute("SELECT k, v FROM bot_state WHERE k LIKE %s", (pattern,), fetch="all")
+    return {r["k"]: r["v"] for r in rows}
 
 
 def has_trading_history() -> bool:

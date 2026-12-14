@@ -73,11 +73,11 @@ class FakeEx:
 
     def create_market_buy_order_with_cost(self, symbol, cost, params=None):
         qty = cost / self.price
-        return {"filled": qty, "cost": cost}
+        return {"status": "closed", "filled": qty, "cost": cost}
 
     def create_market_sell_order(self, symbol, qty, params=None):
         self.sells.append(qty)
-        return {"filled": qty, "cost": qty * self.price}
+        return {"status": "closed", "filled": qty, "cost": qty * self.price}
 
     def fetch_open_orders(self, symbol):
         return list(self.open_orders)
@@ -393,7 +393,7 @@ class Flows(StoreCase):
                                 "stopPrice": 0.0000075, "price": 0.0000072,
                                 "info": {"type": "STOP_LOSS_LIMIT"}}]
         self.ex.create_market_sell_order = lambda sym, qty, params=None: {
-            "filled": qty / 2, "cost": qty / 2 * self.ex.price}
+            "status": "closed", "filled": qty / 2, "cost": qty / 2 * self.ex.price}
         pos = ss.load()["positions"][PEPE]
         asyncio.run(main._spec_sell(PEPE, pos, 2_000_000, self.ex.price, "test"))
         left = ss.load()["positions"][PEPE]

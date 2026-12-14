@@ -214,8 +214,8 @@ All Claude API calls are **logged** to the database with full prompt + response 
 | **Hard Ceilings** | `/risk` can't go above `config.RISK_CEILINGS`, and circuit breakers can only be tightened from chat |
 | **Grid/DCA Strategy** | **Off by default, and testnet only** (`GRID_ENABLED` is ignored in live mode, so it never runs on Binance.US): it trades without approval |
 | **Your Own Orders** | The bot tags every order it places and only ever cancels orders with its tag, so orders you place by hand are left alone. On a binance.com account the bot traded before tagging, cancel its old untagged stops by hand |
-| **Unknown Order Outcomes** | Every market order is saved before it's sent and carries its own id. If the exchange's answer is lost (a timeout, a server error, no fill amount), the bot looks the order up by that id; if it still can't tell, it **halts** and names the order, without changing any record. Orders left unsettled by a crash are checked at the next start |
-| **One Database per Account** | A database belongs to one exchange and mode (paper, testnet or live). The bot refuses to start on a database recorded for another, so paper positions, history and halts never drive live trades |
+| **Order Journal** | Every market order is written to the database before anything happens (for a sell, before its stop-loss comes off, with that stop) and carries its own id. Its fill is recorded, and the entry deleted, in one database transaction, so a fill is booked exactly once even across a crash. If the exchange's answer is lost (a timeout, a server error, a fill that isn't final), the bot looks the order up by its id; if it still can't tell, it **halts** without changing any record. See [Interrupted orders](#interrupted-orders) |
+| **One Database per Account** | A database belongs to one exchange, one mode (paper, testnet or live) and, for testnet and live, one exchange account. The bot refuses to start on a database recorded for another, so paper positions, history and halts never drive live trades, nor one account's another's |
 | **Flash Crash Detection** | >2% drop in 5min → emergency alert + immediate analysis |
 | **Allocation Caps** | BTC max 60%, ETH max 25%, other coins max 15% each, total crypto max 80%. Trade size: BTC $6–15, ETH $6–10, alts $6–8 |
 | **Position Limit** | At most 4 coins held at once (`MAX_OPEN_POSITIONS`); a buy that would open a 5th is refused, and new coins stop being analysed until one closes |
@@ -273,6 +273,7 @@ Dashboard repo: [crypto_bot_dashboard](https://github.com/dineshstack/crypto_bot
 |---------|-------------|
 | `/start` | Start the trading loop. Also clears a circuit-breaker halt and restarts the loss-streak count |
 | `/stop` | Pause the bot (stays paused across restarts until `/start`) |
+| `/orders` | Interrupted orders that keep trading off; `/orders drop ID` once you've settled one by hand (see [Interrupted orders](#interrupted-orders)) |
 | `/status` | Portfolio: each coin held with its value, share, average entry and unrealised P&L; open positions out of 4; the coins being analysed; live prices |
 | `/analyze` | Run a full cycle now |
 | `/history` | Last 5 trades with outcomes |
@@ -456,7 +457,9 @@ To start over, stop the bot and run `venv/bin/python paper_exchange.py reset [US
 
 #### One database per account
 
-The database records which account it belongs to, the exchange and mode (e.g. `binanceus:paper`), the first time the bot starts on it. Started with any other, the bot refuses and says so: positions, the spec sleeve, halts, `/risk` settings and the trade history behind sizing and the circuit breakers would otherwise carry from paper into live. Give each account its own database: set `PG_DATABASE` in `.env` (e.g. `crypto_bot_live`), then run `bash deploy/setup_postgres.sh` to create it.
+The database records which account it belongs to the first time the bot starts on it: the exchange and mode (e.g. `binanceus:paper`), and for testnet and live the exchange account the API key belongs to. Started with any other, the bot refuses and says so: positions, the spec sleeve, halts, `/risk` settings and the trade history behind sizing and the circuit breakers would otherwise carry from paper into live, or from one Binance.US account into another. Give each account its own database: set `PG_DATABASE` in `.env` (e.g. `crypto_bot_live`), then run `bash deploy/setup_postgres.sh` to create it.
+
+The exchange account is recognised by its user id where the exchange reports one, so a new API key for the same account just works. Where it doesn't, the bot falls back to a fingerprint of the API key: after rotating the key, stop the bot and run `venv/bin/python account.py bind --force` to confirm it's the same account.
 
 A database with trading history from before this check isn't bound yet, so the bot refuses it until you say whose it is. If it belongs to the account `.env` selects, stop the bot and run `venv/bin/python account.py bind`.
 
@@ -526,7 +529,16 @@ While the sleeve has a budget, the bot scans new and trending coins once a day a
 
 `/stop` pauses trading, and the pause survives restarts. A circuit breaker halts the same way and tells you why. Review what happened, then `/start` to resume: it clears the halt and restarts the loss-streak count.
 
-While stopped or halted, no buy goes through: core trades and spec buys are refused even if you press ✅ on a prompt sent earlier, and still after you `/start` again. `/spec close` still works, since selling only reduces risk. If `/stop` can't save the halt to the database it says so; and if the bot restarts and can't read the halt state, it stays stopped until you send `/start`.
+While stopped or halted, no buy goes through: core trades and spec buys are refused even if you press ✅ on a prompt sent earlier, and still after you `/start` again. The check is made at the last moment, right before the order goes to the exchange. An order already sent when you `/stop` can't be recalled, but its fill is still recorded. `/spec close` still works, since selling only reduces risk. If `/stop` can't save the halt to the database it says so; and if the bot restarts and can't read the halt state, it stays stopped until you send `/start`.
+
+#### Interrupted orders
+
+An order interrupted by a crash, a database error or an exchange that won't confirm the outcome stays in the order journal. On every boot and every `/start`, before trading, the bot settles each one:
+
+- It looks the order up on the exchange by its id. Not there: it never went out. Filled: the fill is recorded now, in the ledger it was for (core or spec), exactly once.
+- It makes sure the coin has its stop-loss: one the sell had taken off is put back, and one a buy hadn't placed yet is placed.
+
+You get a message listing what was settled. An order it can't settle (the exchange is unreachable, or the order isn't final yet) keeps trading off: `/start` says why and tries again each time, and `/orders` lists what's waiting. If one can never be settled, check it on the exchange by its id, fix the records by hand if it filled, then `/orders drop ID`.
 
 ---
 
@@ -581,7 +593,8 @@ crypto_bot/
 ├── multi_asset.py          # Per-coin snapshots + whole-portfolio valuation
 ├── universe.py             # Tradable allowlist, checked against the exchange at startup
 ├── paper_exchange.py       # Paper trading: simulated account on real prices
-├── account.py              # One database, one account (exchange + mode)
+├── account.py              # One database, one account (exchange, mode, exchange account)
+├── order_journal.py        # Orders journaled in the database until their fill is booked
 ├── coin_selection.py       # Per-cycle coin ranking + position limit
 ├── risk_settings.py        # /risk limits inside hard ceilings
 ├── spec_sleeve.py          # Speculative sleeve: budget, opens, exits

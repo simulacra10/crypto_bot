@@ -52,7 +52,7 @@ class FakeExchange:
         if self.reject:
             raise ccxt.InvalidOrder(self.reject)
         self.orders.append((symbol, qty))
-        return {"filled": qty, "cost": qty * 2500.0}
+        return {"status": "closed", "filled": qty, "cost": qty * 2500.0}
 
 
 class TakeProfitSell(unittest.TestCase):

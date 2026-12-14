@@ -1,17 +1,18 @@
 """
-Orders whose outcome isn't known (re-audit 2026-12-14).
+Order outcomes and recovery (re-audits of 2026-12-14).
 
-A timeout or server error can come back after the exchange executed the
-order, and a response without `filled` says nothing about the fill. Before,
-the first was booked as a failure (stop put back over coins already sold)
-and the second as a full fill. Now every market order carries a tagged
-client id, is saved as pending before it's sent, and is looked up by that id;
-if that fails too, the bot halts without touching any record.
+Every market order is journaled before its first side effect — for a sell,
+before its stop is cancelled — and its entry is deleted only in the same
+transaction that books its fill. An entry left over (a crash, a database
+error, an outcome the exchange wouldn't confirm) is settled before trading
+starts: looked up, its stop put back, booked exactly once. Until it is,
+neither boot nor /start trades.
 
     venv/bin/python -m unittest tests.test_order_outcomes -v
 """
 import asyncio
-import json
+import contextlib
+import threading
 import unittest
 from unittest import mock
 
@@ -30,12 +31,14 @@ class Ex:
     """A spot account with one ETH position and its resting stop."""
 
     def __init__(self):
-        self.eth, self.usdt, self.price = 1.0, 0.0, 2500.0
+        self.eth, self.usdt, self.price = 1.0, 100.0, 2500.0
+        self.log: list[tuple] = []        # side effects, in order
         self.sent: list[dict] = []        # params of each market order
         self.book: dict[str, dict] = {}   # cid → order, as the exchange knows it
-        self.on_send = None               # raise after (or instead of) executing
+        self.on_send = None               # raised after (or instead of) executing
         self.execute = True
-        self.reply_without_fill = False
+        self.reply = None                 # replace the reply: dict of fields
+        self.lookup_status = None         # what a lookup reports as status
         self.lookup_error = None
         self.stops = [{"id": "s1", "clientOrderId": "cbot-sl-1", "side": "sell",
                        "type": "STOP_LOSS_LIMIT", "amount": 1.0, "remaining": 1.0,
@@ -54,11 +57,15 @@ class Ex:
         return list(self.stops)
 
     def cancel_order(self, oid, s):
+        self.log.append(("cancel", oid))
         self.stops = [o for o in self.stops if o["id"] != oid]
 
     def create_order(self, symbol, type, side, amount, price=None, params=None):
-        o = {"id": f"n{len(self.placed)}", "amount": amount, "type": type}
+        o = {"id": f"n{len(self.placed)}", "clientOrderId": (params or {}).get(
+            "newClientOrderId"), "side": side, "amount": amount, "type": type}
         self.placed.append(o)
+        self.stops.append(o)
+        self.log.append(("stop", amount))
         return o
 
     def fetch_balance(self):
@@ -68,19 +75,31 @@ class Ex:
     def fetch_ticker(self, s):
         return {"last": self.price}
 
-    def create_market_sell_order(self, symbol, qty, params=None):
+    def fetch_my_trades(self, symbol, since=None, limit=None, params=None):
+        return []
+
+    def _fill(self, side, qty, params):
         self.sent.append(params or {})
+        self.log.append(("send", side))
         cid = (params or {}).get("newClientOrderId")
         if self.execute:
-            self.eth -= qty
-            self.usdt += qty * self.price
-            self.book[cid] = {"id": "x1", "clientOrderId": cid, "status": "closed",
-                              "filled": qty, "cost": qty * self.price}
+            sign = 1 if side == "buy" else -1
+            self.eth += sign * qty
+            self.usdt -= sign * qty * self.price
+            self.book[cid] = {"id": f"x{len(self.book)}", "clientOrderId": cid,
+                              "side": side, "status": "closed", "filled": qty,
+                              "cost": qty * self.price}
         if self.on_send:
             raise self.on_send
-        if self.reply_without_fill:
-            return {"id": "x1", "status": None, "filled": None}
+        if self.reply is not None:
+            return {"id": "x", "side": side, **self.reply}
         return dict(self.book[cid])
+
+    def create_market_sell_order(self, symbol, qty, params=None):
+        return self._fill("sell", qty, params)
+
+    def create_market_buy_order_with_cost(self, symbol, cost, params=None):
+        return self._fill("buy", cost / self.price, params)
 
     def fetch_order(self, oid, symbol, params=None):
         if self.lookup_error:
@@ -88,81 +107,93 @@ class Ex:
         cid = (params or {}).get("origClientOrderId")
         if cid not in self.book:
             raise ccxt.OrderNotFound(f"no order {cid}")
-        return dict(self.book[cid])
+        out = dict(self.book[cid])
+        if self.lookup_status:
+            out["status"] = self.lookup_status
+        return out
+
+
+class LoggingJournal(executor.MemoryJournal):
+    def __init__(self, log):
+        super().__init__()
+        self.log = log
+
+    def put(self, cid, entry):
+        self.log.append(("journal", cid))
+        super().put(cid, entry)
 
 
 class Executor(unittest.TestCase):
     def setUp(self):
         self.ex = Ex()
-        self.saved: list[dict] = []
-        p = mock.patch.object(executor, "PENDING_HOOK", lambda d: self.saved.append(d))
-        p.start()
-        self.addCleanup(p.stop)
-        self.addCleanup(executor.PENDING.clear)
+        executor.JOURNAL = LoggingJournal(self.ex.log)
 
-    def sell(self):
-        return executor.take_profit_sell(self.ex, ETH, 1.0, 2000.0, 2500.0)
+    def sell(self, guard=None):
+        return executor.take_profit_sell(self.ex, ETH, 1.0, 2000.0, 2500.0, guard=guard)
 
-    def test_every_market_order_carries_a_tagged_client_id_saved_first(self):
+    def entries(self):
+        return executor.JOURNAL.all()
+
+    # finding 4: journal before the stop comes off
+    def test_the_sell_is_journaled_with_its_stop_before_the_stop_is_cancelled(self):
         r = self.sell()
         self.assertTrue(r["success"])
-        cid = self.ex.sent[0]["newClientOrderId"]
-        self.assertTrue(executor.is_bot_order({"clientOrderId": cid}))
-        self.assertIn(cid, self.saved[0], "saved as pending before it was sent")
-        self.assertEqual(self.saved[-1], {}, "cleared once its outcome is known")
+        kinds = [e[0] for e in self.ex.log]
+        self.assertEqual(kinds[:3], ["journal", "cancel", "send"])
+        entry = self.entries()[r["journal_id"]]
+        self.assertEqual(entry["protect"][0]["stopPrice"], 2000.0)
+        self.assertEqual(entry["book"], "core")
 
-    def test_if_the_intent_cant_be_saved_nothing_is_sent(self):
-        def broken(_):
+    def test_if_the_journal_cant_be_written_nothing_is_touched(self):
+        def broken(cid, entry):
             raise RuntimeError("database down")
-        with mock.patch.object(executor, "PENDING_HOOK", broken):
-            r = self.sell()
+        executor.JOURNAL.put = broken
+        r = self.sell()
         self.assertFalse(r["success"])
-        self.assertEqual(self.ex.sent, [])
-        self.assertEqual(executor.PENDING, {})
+        self.assertFalse(r["submitted"])
+        self.assertEqual(self.ex.log, [], "no stop cancelled, no order sent")
+
+    # finding 1: the entry outlives the fill until it's booked
+    def test_a_fill_stays_journaled_until_it_is_booked(self):
+        r = self.sell()
+        self.assertIn(r["journal_id"], self.entries())
+
+    def test_a_fill_that_is_not_final_is_not_accepted(self):
+        self.ex.reply = {"status": "open", "filled": 0.4, "cost": 1000.0}
+        self.ex.lookup_status = "open"
+        r = self.sell()
+        self.assertFalse(r["success"])
+        self.assertIn(r["outcome_unknown"], self.entries(), "kept for recovery")
+
+    def test_a_partial_reply_is_followed_to_its_final_fill(self):
+        self.ex.reply = {"status": "open", "filled": 0.4, "cost": 1000.0}
+        r = self.sell()                          # the lookup finds it closed, all sold
+        self.assertTrue(r["success"])
+        self.assertEqual(r["btc_amount"], 1.0)
 
     def test_a_timeout_after_the_order_executed_books_the_real_fill(self):
-        """Before: a failure — and the stop went back on coins already sold."""
         self.ex.on_send = ccxt.RequestTimeout("read timed out")
         r = self.sell()
         self.assertTrue(r["success"], r)
         self.assertEqual(r["btc_amount"], 1.0)
         self.assertEqual(self.ex.placed, [], "no stop over coins that are gone")
 
-    def test_a_reply_without_fill_is_looked_up_not_taken_as_full(self):
-        self.ex.reply_without_fill = True
-        real = self.ex.create_market_sell_order
-        self.ex.create_market_sell_order = (       # the exchange filled only half
-            lambda symbol, qty, params=None: real(symbol, qty / 2, params))
-        r = self.sell()
-        self.assertTrue(r["success"])
-        self.assertEqual(r["btc_amount"], 0.5)
-        self.assertTrue(r.get("partial"))
-
-    def test_a_timeout_for_an_order_that_never_arrived_is_a_failure(self):
+    def test_an_order_that_never_arrived_restores_the_stop_and_closes_its_entry(self):
         self.ex.execute = False
         self.ex.on_send = ccxt.NetworkError("connection reset")
         r = self.sell()
         self.assertFalse(r["success"])
         self.assertNotIn("outcome_unknown", r)
         self.assertEqual(len(self.ex.placed), 1, "still held: the stop comes back")
-        self.assertEqual(executor.PENDING, {})
+        self.assertEqual(self.entries(), {})
 
     def test_unknown_when_the_lookup_fails_too(self):
         self.ex.on_send = ccxt.ExchangeNotAvailable("503")
         self.ex.lookup_error = ccxt.NetworkError("still down")
         r = self.sell()
         self.assertFalse(r["success"])
-        cid = self.ex.sent[0]["newClientOrderId"]
-        self.assertEqual(r["outcome_unknown"], cid)
-        self.assertIn(cid, executor.PENDING, "kept for the next start to check")
+        self.assertIn(r["outcome_unknown"], self.entries())
         self.assertEqual(self.ex.placed, [], "nothing held any more: no stop restored")
-
-    def test_a_reply_without_fill_and_no_lookup_is_unknown(self):
-        self.ex.reply_without_fill = True
-        self.ex.lookup_error = ccxt.NetworkError("down")
-        r = self.sell()
-        self.assertFalse(r["success"])
-        self.assertIn("outcome_unknown", r)
 
     def test_a_rejection_is_not_looked_up(self):
         self.ex.execute = False
@@ -170,21 +201,45 @@ class Executor(unittest.TestCase):
         self.ex.lookup_error = AssertionError("looked up a rejected order")
         r = self.sell()
         self.assertFalse(r["success"])
-        self.assertNotIn("outcome_unknown", r)
+        self.assertEqual(self.entries(), {})
+
+    # finding 3: the halt is checked in the worker, at the order
+    def test_a_stop_after_the_flow_checked_still_stops_the_order(self):
+        calls = []
+
+        def guard():                  # running when the flow checked; /stop lands after
+            calls.append(1)
+            return len(calls) == 1
+        r = self.sell(guard)
+        self.assertFalse(r["success"])
+        self.assertFalse(r["submitted"])
+        self.assertNotIn(("send", "sell"), self.ex.log)
+        self.assertEqual(len(self.ex.placed), 1, "the stop it released is put back")
+        self.assertEqual(self.entries(), {})
+
+    def test_a_stopped_bot_touches_nothing(self):
+        r = self.sell(lambda: False)
+        self.assertFalse(r["submitted"])
+        self.assertEqual(self.ex.log, [])
+
+    def test_a_buy_journals_what_recovery_needs(self):
+        r = executor.spec_buy(self.ex, ETH, 50.0, 2500.0, 0.2, "STOP_LOSS_LIMIT",
+                              tp_pct=0.5)
+        entry = self.entries()[r["journal_id"]]
+        self.assertEqual((entry["book"], entry["stop_pct"], entry["tp_pct"]),
+                         ("spec", 0.2, 0.5))
 
 
-class BotHalts(unittest.TestCase):
-    """An unknown outcome halts the bot and leaves every record as it was."""
+class Harness(unittest.TestCase):
+    """main with a fake exchange, an in-memory bot_state and recorded writes."""
 
     def setUp(self):
-        self.said, self.halts = [], []
-
-        async def say(text):
-            self.said.append(text)
         self.ex = Ex()
-        self.ex.on_send = ccxt.RequestTimeout("timed out")
-        self.ex.lookup_error = ccxt.NetworkError("down")
-        self.state = {}
+        self.state, self.halts, self.said = {}, [], []
+        self.positions, self.trades = [], []
+
+        async def say(text, *a, **k):
+            self.said.append(text)
         for p in (mock.patch.multiple(main, exchange=self.ex, _say=say, notify=say,
                                       bot_active=True),
                   mock.patch.object(main, "_persist_halt",
@@ -193,59 +248,180 @@ class BotHalts(unittest.TestCase):
                   mock.patch.object(main.db, "get_state", lambda k: self.state.get(k)),
                   mock.patch.object(main.db, "set_state",
                                     lambda k, v: self.state.__setitem__(k, v)),
-                  mock.patch.object(executor, "PENDING_HOOK", None)):
+                  mock.patch.object(main.db, "update_position",
+                                    lambda *a: self.positions.append(a)),
+                  mock.patch.object(main.db, "log_trade",
+                                    lambda *a: self.trades.append(a) or "1")):
             p.start()
             self.addCleanup(p.stop)
-        self.addCleanup(executor.PENDING.clear)
 
+    def journal(self, cid, **entry):
+        executor.JOURNAL.put(cid, {"symbol": ETH, "ts": 0, "price": 2500.0, **entry})
+
+    def executed(self, cid, side, qty):
+        self.ex.book[cid] = {"id": "x9", "clientOrderId": cid, "side": side,
+                             "status": "closed", "filled": qty, "cost": qty * 2500.0}
+
+
+class Dispatch(Harness):
+    def test_the_fill_and_its_entry_go_together(self):
+        def call():
+            return executor.take_profit_sell(self.ex, ETH, 1.0, 2000.0, 2500.0)
+        r = asyncio.run(main._dispatch(call, lambda r: main.db.update_position(
+            ETH, "sell", r["btc_amount"], r["amount_usd"])))
+        self.assertEqual(len(self.positions), 1)
+        self.assertEqual(executor.JOURNAL.all(), {})
+        self.assertTrue(r["success"])
+
+    def test_a_fill_that_cant_be_recorded_stays_journaled_and_halts(self):
+        def call():
+            return executor.take_profit_sell(self.ex, ETH, 1.0, 2000.0, 2500.0)
+
+        def broken(r):
+            raise RuntimeError("database down")
+
+        @contextlib.contextmanager
+        def transaction():           # what database.atomic does: all or nothing
+            saved = executor.JOURNAL.all()
+            try:
+                yield
+            except Exception:
+                executor.JOURNAL._entries = saved
+                raise
+        with mock.patch.object(main.db, "atomic", transaction), \
+             self.assertRaises(main.BookingFailed):
+            asyncio.run(main._dispatch(call, broken))
+        self.assertEqual(len(executor.JOURNAL.all()), 1)
+        self.assertFalse(main.bot_active)
+        self.assertTrue(self.halts)
+
+    def test_a_fill_already_booked_by_recovery_is_not_booked_again(self):
+        def call():
+            r = executor.take_profit_sell(self.ex, ETH, 1.0, 2000.0, 2500.0)
+            executor.JOURNAL.drop(r["journal_id"])      # recovery got there first
+            return r
+        booked = []
+        asyncio.run(main._dispatch(call, booked.append))
+        self.assertEqual(booked, [])
+
+    def test_a_stop_that_cancels_the_flow_does_not_lose_the_fill(self):
+        """/stop cancels the cycle while the order is out: before, the worker
+        filled it and nothing recorded it."""
+        release, booked = threading.Event(), []
+
+        def call():
+            release.wait(5)
+            return executor.take_profit_sell(self.ex, ETH, 1.0, 2000.0, 2500.0)
+
+        async def scenario():
+            flow = asyncio.ensure_future(main._dispatch(call, booked.append))
+            await asyncio.sleep(0.05)
+            flow.cancel()                             # /stop cancels the cycle
+            release.set()
+            await asyncio.gather(*main._inflight, return_exceptions=True)
+            return flow
+        flow = asyncio.run(scenario())
+        self.assertTrue(flow.cancelled())
+        self.assertEqual(len(booked), 1, "booked although the flow was cancelled")
+        self.assertEqual(executor.JOURNAL.all(), {})
+
+
+class Recovery(Harness):
+    def test_a_fill_found_after_a_crash_is_booked_once(self):
+        self.journal("cbot-buy-a", side="buy", book="core", cost=50.0, stop_price=2300.0)
+        self.executed("cbot-buy-a", "buy", 0.02)
+        self.ex.stops = []                          # crashed before its stop went on
+        self.assertIsNone(asyncio.run(main._settle_orders()))
+        self.assertEqual(self.positions, [(ETH, "buy", 0.02, 50.0)])
+        self.assertEqual(len(self.trades), 1)
+        self.assertEqual(executor.JOURNAL.all(), {})
+        self.assertEqual(len(self.ex.placed), 1, "its stop is placed")
+        self.assertIsNone(asyncio.run(main._settle_orders()))
+        self.assertEqual(len(self.positions), 1, "not booked twice")
+
+    def test_a_spec_buy_is_booked_into_the_sleeve_with_its_exits(self):
+        self.journal("cbot-buy-b", side="buy", book="spec", cost=50.0, stop_pct=0.2,
+                     stop_type="STOP_LOSS_LIMIT", tp_pct=0.5)
+        self.executed("cbot-buy-b", "buy", 0.02)
+        asyncio.run(main._settle_orders())
+        pos = ss.load()["positions"][ETH]
+        self.assertEqual((pos["qty"], pos["stop_pct"], pos["tp_pct"]), (0.02, 0.2, 0.5))
+        self.assertEqual(self.positions, [], "not in the core ledger")
+
+    def test_a_crash_between_cancelling_the_stop_and_selling_puts_the_stop_back(self):
+        self.journal("cbot-sell-c", side="sell", book="core", qty=1.0,
+                     protect=executor._protect_list(self.ex.stops))
+        self.ex.stops = []                          # cancelled; the sell never went out
+        self.assertIsNone(asyncio.run(main._settle_orders()))
+        self.assertEqual(len(self.ex.placed), 1)
+        self.assertEqual(self.positions, [])
+        self.assertEqual(executor.JOURNAL.all(), {})
+
+    def test_an_order_that_cant_be_checked_keeps_its_entry_and_trading_off(self):
+        self.journal("cbot-sell-d", side="sell", book="core", qty=1.0, protect=[])
+        self.ex.lookup_error = ccxt.NetworkError("down")
+        refusal = asyncio.run(main._settle_orders())
+        self.assertIn("cbot-sell-d", refusal)
+        self.assertIn("cbot-sell-d", executor.JOURNAL.all(), "never erased")
+        self.assertTrue(self.halts)
+
+    def test_the_entry_survives_a_halt_that_cant_be_saved(self):
+        """Before: the record was erased first, then the halt write failed."""
+        self.journal("cbot-sell-e", side="sell", book="core", qty=1.0, protect=[])
+        self.ex.lookup_error = ccxt.NetworkError("down")
+        with mock.patch.object(main, "_persist_halt", lambda r: False):
+            self.assertIsNotNone(asyncio.run(main._settle_orders()))
+        self.assertIn("cbot-sell-e", executor.JOURNAL.all())
+        self.assertIsNotNone(asyncio.run(main._settle_orders()),
+                             "the entry alone still blocks the next start")
+
+    def test_an_order_still_open_is_not_settled(self):
+        self.journal("cbot-buy-f", side="buy", book="core", cost=50.0)
+        self.executed("cbot-buy-f", "buy", 0.01)
+        self.ex.lookup_status = "open"
+        self.assertIsNotNone(asyncio.run(main._settle_orders()))
+        self.assertEqual(self.positions, [])
+
+    def test_start_refuses_and_keeps_the_halt_while_an_order_is_unsettled(self):
+        self.journal("cbot-sell-g", side="sell", book="core", qty=1.0, protect=[])
+        self.ex.lookup_error = ccxt.NetworkError("down")
+        self.state["halted"] = "order outcome unknown"
+        replies = []
+
+        class Msg:
+            async def reply_text(self, text, **k):
+                replies.append(text)
+        update = mock.Mock(message=Msg())
+        with mock.patch.multiple(main, bot_active=False, _auth=lambda u: True), \
+             mock.patch.object(main.db, "clear_state") as clear, \
+             mock.patch.object(main, "_start_trading") as start:
+            asyncio.run(main.cmd_start(update, None))
+        start.assert_not_called()
+        clear.assert_not_called()
+        self.assertIn("Not started", replies[0])
+
+    def test_boot_does_not_auto_start_while_an_order_is_unsettled(self):
+        self.journal("cbot-sell-h", side="sell", book="core", qty=1.0, protect=[])
+        self.ex.lookup_error = ccxt.NetworkError("down")
+        app = mock.Mock()
+        app.bot.send_message = mock.AsyncMock()
+        with mock.patch.multiple(main, bot_active=False), \
+             mock.patch.object(main, "_start_trading") as start:
+            asyncio.run(main._post_init(app))
+        start.assert_not_called()
+
+
+class BotHalts(Harness):
     def test_spec_sell_with_unknown_outcome(self):
+        self.ex.on_send = ccxt.RequestTimeout("timed out")
+        self.ex.lookup_error = ccxt.NetworkError("down")
         ss.record_open(ETH, 1.0, 2000.0, 0.2, "STOP_LOSS_LIMIT")
         before = ss.load()["positions"][ETH]
-        pos = dict(before)
-        asyncio.run(main._spec_sell(ETH, pos, 1.0, 2500.0, "test"))
+        asyncio.run(main._spec_sell(ETH, dict(before), 1.0, 2500.0, "test"))
         self.assertEqual(ss.load()["positions"][ETH], before, "ledger untouched")
         self.assertFalse(main.bot_active)
-        self.assertTrue(self.halts and "unknown" in self.halts[0])
         self.assertTrue(any("outcome unknown" in s for s in self.said), self.said)
-
-
-class StartupReconcile(unittest.TestCase):
-    def setUp(self):
-        self.state, self.halts = {}, []
-        self.ex = Ex()
-        for p in (mock.patch.object(main, "exchange", self.ex),
-                  mock.patch.object(main.db, "get_state", lambda k: self.state.get(k)),
-                  mock.patch.object(main.db, "set_state",
-                                    lambda k, v: self.state.__setitem__(k, v)),
-                  mock.patch.object(main.db, "log_event"),
-                  mock.patch.object(main, "_persist_halt",
-                                    lambda r: self.halts.append(r) or True)):
-            p.start()
-            self.addCleanup(p.stop)
-
-    def pending(self, cid):
-        self.state[main.PENDING_KEY] = json.dumps({cid: {"symbol": ETH, "side": "sell",
-                                                         "ts": 0}})
-
-    def test_an_order_that_executed_while_down_halts_and_is_named(self):
-        self.ex.book["cbot-sell-a"] = {"status": "closed", "filled": 1.0}
-        self.pending("cbot-sell-a")
-        main._reconcile_pending()
-        self.assertEqual(len(self.halts), 1)
-        self.assertIn("cbot-sell-a", self.halts[0])
-        self.assertEqual(json.loads(self.state[main.PENDING_KEY]), {})
-
-    def test_an_order_that_never_arrived_is_forgotten(self):
-        self.pending("cbot-sell-b")
-        main._reconcile_pending()
-        self.assertEqual(self.halts, [])
-        self.assertEqual(json.loads(self.state[main.PENDING_KEY]), {})
-
-    def test_an_order_that_cant_be_checked_halts(self):
-        self.ex.lookup_error = ccxt.NetworkError("down")
-        self.pending("cbot-sell-c")
-        main._reconcile_pending()
-        self.assertIn("couldn't check", self.halts[0])
+        self.assertEqual(len(executor.JOURNAL.all()), 1, "kept for /start to settle")
 
 
 class PaperLookup(unittest.TestCase):
@@ -266,32 +442,44 @@ class PaperLookup(unittest.TestCase):
 
 
 class OneDatabaseOneAccount(unittest.TestCase):
-    """Paper and live shared positions, the spec sleeve, halts and the
-    trades table: a database now belongs to one exchange + mode."""
+    """A database belongs to one exchange + mode and, live, one exchange account."""
 
     def setUp(self):
         self.state, self.history = {}, False
         for p in (mock.patch.object(account.db, "get_state", lambda k: self.state.get(k)),
                   mock.patch.object(account.db, "set_state",
                                     lambda k, v: self.state.__setitem__(k, v)),
+                  mock.patch.object(account.db, "clear_state",
+                                    lambda k: self.state.pop(k, None) is not None),
                   mock.patch.object(account.db, "has_trading_history",
                                     lambda: self.history),
-                  mock.patch.multiple(config, EXCHANGE="binanceus", MODE="paper")):
+                  mock.patch.multiple(config, EXCHANGE="binanceus", MODE="paper",
+                                      PAPER=True, BINANCE_API_KEY="key-1")):
             p.start()
             self.addCleanup(p.stop)
 
+    def live(self):
+        p = mock.patch.multiple(config, MODE="live", PAPER=False)
+        p.start()
+        self.addCleanup(p.stop)
+
+    @staticmethod
+    def exchange(uid=None):
+        ex = mock.Mock()
+        ex.fetch_balance.return_value = {"info": {"uid": uid} if uid else {}}
+        return ex
+
     def test_a_fresh_database_is_bound_to_the_account(self):
-        self.assertIsNone(account.check())
+        self.assertIsNone(account.check(self.exchange()))
         self.assertEqual(self.state[account.STATE_KEY], "binanceus:paper")
-        self.assertIsNone(account.check())
+        self.assertNotIn(account.ID_KEY, self.state, "paper has no exchange account")
 
     def test_switching_paper_to_live_on_the_same_database_is_refused(self):
         account.check()
-        with mock.patch.object(config, "MODE", "live"):
-            why = account.check()
+        self.live()
+        why = account.check(self.exchange(1))
         self.assertIn("binanceus:paper", why)
         self.assertIn("PG_DATABASE", why)
-        self.assertEqual(self.state[account.STATE_KEY], "binanceus:paper")
 
     def test_another_exchange_is_refused(self):
         account.check()
@@ -302,19 +490,48 @@ class OneDatabaseOneAccount(unittest.TestCase):
         self.history = True
         why = account.check()
         self.assertIn("account.py bind", why)
-        self.assertNotIn(account.STATE_KEY, self.state)
         account.bind()
         self.assertIsNone(account.check())
 
-    def test_startup_refuses_a_mismatch(self):
+    # finding 5: two live accounts on one exchange
+    def test_another_live_account_on_the_same_exchange_is_refused(self):
+        self.live()
+        self.assertIsNone(account.check(self.exchange(111)))
+        why = account.check(self.exchange(222))
+        self.assertIn("another", why)
+        self.assertIn("uid:111", why)
+
+    def test_a_new_api_key_for_the_same_account_is_fine(self):
+        self.live()
+        account.check(self.exchange(111))
+        with mock.patch.object(config, "BINANCE_API_KEY", "key-2"):
+            self.assertIsNone(account.check(self.exchange(111)))
+
+    def test_without_a_user_id_a_new_key_must_be_confirmed(self):
+        self.live()
+        self.assertIsNone(account.check(self.exchange()))
+        with mock.patch.object(config, "BINANCE_API_KEY", "key-2"):
+            why = account.check(self.exchange())
+            self.assertIn("bind --force", why)
+            account.bind(self.exchange())
+            self.assertIsNone(account.check(self.exchange()))
+
+    def test_a_binding_from_before_account_ids_adopts_the_id(self):
+        self.state[account.STATE_KEY] = "binanceus:live"
+        self.live()
+        self.assertIsNone(account.check(self.exchange(111)))
+        self.assertEqual(self.state[account.ID_KEY], "uid:111")
+
+    def test_startup_refuses_a_mismatch_before_anything_else(self):
         self.state[account.STATE_KEY] = "binanceus:live"
         with mock.patch.multiple(config, ANTHROPIC_API_KEY="k", TELEGRAM_TOKEN="t",
-                                 TELEGRAM_CHAT_ID="1", PAPER=True), \
+                                 TELEGRAM_CHAT_ID="1"), \
              mock.patch.object(main.db, "init"), \
-             mock.patch.object(main.md, "get_exchange") as get_exchange, \
+             mock.patch.object(main.md, "get_exchange", return_value=self.exchange()), \
+             mock.patch.object(main.risk_settings, "load") as load, \
              self.assertRaises(SystemExit):
             main.main()
-        get_exchange.assert_not_called()
+        load.assert_not_called()
 
 
 if __name__ == "__main__":

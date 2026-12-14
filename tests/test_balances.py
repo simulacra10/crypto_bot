@@ -79,13 +79,13 @@ class LockingExchange:
             raise ccxt.InsufficientFunds("binance -2010 Account has insufficient balance")
         self.btc -= qty
         self.sold.append(qty)
-        return {"filled": qty, "cost": qty * 100_000.0}
+        return {"status": "closed", "filled": qty, "cost": qty * 100_000.0}
 
     def create_market_buy_order_with_cost(self, symbol, cost, params=None):
         qty = cost / 100_000.0
         self.btc += qty
         self.usdt -= cost
-        return {"filled": qty, "cost": cost}
+        return {"status": "closed", "filled": qty, "cost": cost}
 
     def create_order(self, symbol, type, side, amount, price=None, params=None):
         if self.fail_restore:

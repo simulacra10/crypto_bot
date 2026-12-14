@@ -65,12 +65,12 @@ class Ex:
     def create_market_sell_order(self, symbol, qty, params=None):
         filled = qty * self.fill_ratio
         self.sells.append(qty)
-        return {"filled": filled, "cost": filled * self.price,
+        return {"status": "closed", "filled": filled, "cost": filled * self.price,
                 "status": "closed" if filled else "expired"}
 
     def create_market_buy_order_with_cost(self, symbol, cost, params=None):
         self.buys.append(cost)
-        return {"filled": cost / self.price, "cost": cost}
+        return {"status": "closed", "filled": cost / self.price, "cost": cost}
 
     def create_order(self, symbol, type, side, amount, price=None, params=None):
         self.created.append({"type": type, "amount": float(amount), "params": params or {}})

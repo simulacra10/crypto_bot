@@ -70,7 +70,7 @@ class FakeExchange:
         self.cancelled.append(order_id)
 
     def create_market_sell_order(self, symbol, qty, params=None):
-        return {"filled": qty, "cost": qty * 100_000.0}
+        return {"status": "closed", "filled": qty, "cost": qty * 100_000.0}
 
     def create_order(self, **kw):
         self.created.append(kw)
@@ -161,7 +161,7 @@ class TakeProfitNeedsApprovalInLive(unittest.TestCase):
         main.db.log_trade = lambda *a, **k: "1"
         main.db.log_event = lambda *a, **k: None
         main.notify = fake_notify
-        main.executor.take_profit_sell = lambda ex, sym, qty, *a: (
+        main.executor.take_profit_sell = lambda ex, sym, qty, *a, **k: (
             self.sells.append((sym, qty)) or
             {"action": "sell", "success": True, "submitted": True,
              "amount_usd": qty * 2600.0, "btc_amount": qty}
@@ -236,7 +236,7 @@ class TakeProfitNeedsApprovalInLive(unittest.TestCase):
     def test_it_sells_at_the_fresh_price(self):
         config.TESTNET = False
         captured = []
-        main.executor.take_profit_sell = lambda ex, sym, qty, avg, px: (
+        main.executor.take_profit_sell = lambda ex, sym, qty, avg, px, **k: (
             captured.append(px) or {"action": "sell", "success": True, "submitted": True,
                                     "amount_usd": qty * px, "btc_amount": qty})
         self.assertTrue(self._run(approve=True, price_then=2610.0))

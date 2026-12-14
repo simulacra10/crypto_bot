@@ -107,7 +107,8 @@ class CycleExecutesTheChosenSize(CycleHarness):
     def test_choosing_double_reaches_the_executor(self):
         scales, asked = [], []
 
-        def record(ex, decision, s, port, size_scale=1.0, dry_run=False, max_usd=None):
+        def record(ex, decision, s, port, size_scale=1.0, dry_run=False, max_usd=None,
+                   guard=None):
             scales.append((s["symbol"], size_scale, dry_run))
             return {"action": decision["action"], "success": True, "submitted": not dry_run,
                     "amount_usd": 8.0 * size_scale, "btc_amount": 0.0001,
@@ -142,7 +143,8 @@ class CycleRechecksAfterApproval(CycleHarness):
         main.exchange.fetch_ticker.side_effect = lambda sym: {"last": self.price[sym]}
 
     def run_live(self, answer=1.0, during=None):
-        def record(ex, decision, s, port, size_scale=1.0, dry_run=False, max_usd=None):
+        def record(ex, decision, s, port, size_scale=1.0, dry_run=False, max_usd=None,
+                   guard=None):
             if not dry_run:
                 self.calls.append((s["symbol"], size_scale, max_usd, s["price"]))
             return {"action": decision["action"], "success": True, "submitted": not dry_run,

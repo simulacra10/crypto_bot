@@ -58,6 +58,7 @@ import market_data as md
 import claude_analyzer
 import account
 import executor
+import order_journal
 import database as db
 import attribution
 import self_correction
@@ -144,18 +145,66 @@ def _persist_halt(reason: str) -> bool:
         return False
 
 
-PENDING_KEY = "pending_orders"
+# ── Orders: dispatch, booking and recovery (see executor's order journal) ────
+_inflight: set = set()     # order dispatches still running — a /stop doesn't cut them off
 
 
-def _persist_pending(pending: dict) -> None:
-    """executor.PENDING_HOOK: an order's intent is saved before it's sent
-    (raises if it can't be — then the order isn't sent)."""
-    db.set_state(PENDING_KEY, json.dumps(pending))
+class BookingFailed(Exception):
+    """A fill came back but couldn't be recorded (it stays journaled)."""
+
+
+def _guard(session: int):
+    """For the executor: checked in its worker thread right before an order
+    is sent, so a /stop after the flow's last check still stops it."""
+    return lambda: _trading_in(session)
+
+
+async def _dispatch(call, book=None) -> dict:
+    """
+    Run an order (`call`, in a worker thread) and book its result — to the
+    end even if the flow that started it is cancelled: /stop cancels the
+    cycle, but the worker keeps going and what it fills must be recorded.
+
+    `book(result)` writes the records. For a fill (result["journal_id"]) it
+    runs in one transaction with deleting the journal entry, and only if this
+    call deleted it — so a fill is booked exactly once: here, or by recovery.
+    """
+    async def run():
+        result = await asyncio.to_thread(call)
+        cid = result.get("journal_id")
+        try:
+            with db.atomic():
+                owned = executor.JOURNAL.drop(cid) if cid else True
+                if book is not None and owned:
+                    book(result)
+        except Exception as exc:
+            if not cid:
+                raise
+            await _halt_unbooked(result, exc)
+            raise BookingFailed(f"{result.get('action')} filled but not recorded: {exc}") from exc
+        return result
+
+    task = asyncio.ensure_future(run())
+    _inflight.add(task)
+    task.add_done_callback(_inflight.discard)
+    return await asyncio.shield(task)
+
+
+async def _halt_unbooked(result: dict, exc: Exception) -> None:
+    global bot_active
+    cid = result["journal_id"]
+    bot_active = False
+    logger.error("Fill of order %s couldn't be recorded: %s", cid, exc)
+    _persist_halt(f"fill not recorded: order {cid}")
+    await notify("⛔ *Halted — a fill couldn't be recorded*\n" + _esc(
+        f"Order {cid} filled, but writing it to the database failed ({exc}). It's kept "
+        f"in the order journal: /start books it once the database is back."))
 
 
 async def _halt_for_unknown_order(result: dict, symbol: str) -> None:
     """The exchange may or may not have executed an order: stop trading and
-    say which order to check. No ledger, budget or position was changed."""
+    say which order. No record was changed; the order stays journaled and
+    every /start looks it up again before trading resumes."""
     global bot_active
     cid = result["outcome_unknown"]
     reason = f"order outcome unknown: {symbol} {cid}"
@@ -167,36 +216,98 @@ async def _halt_for_unknown_order(result: dict, symbol: str) -> None:
         "⛔ *Halted — order outcome unknown*\n" + _esc(
             f"{symbol} order {cid}: {config.EXCHANGE_NAME} may or may not have executed "
             f"it, and looking it up failed. The bot's records weren't changed.\n"
-            f"Check your open orders and trade history for that order id, then /start."
-            + ("" if saved else "\n⚠️ The halt couldn't be saved: set BOT_AUTO_START=false "
-                                "before any restart.")))
+            f"/start looks it up again and books it before trading resumes; /orders "
+            f"shows it."
+            + ("" if saved else "\n⚠️ The halt couldn't be saved — the unsettled order "
+                                "still keeps trading from starting.")))
 
 
-def _reconcile_pending() -> None:
-    """At startup: orders saved as pending whose outcome was never settled
-    (a crash, or a halt). Not on the exchange → forgotten. Executed, or
-    still unknown → durable halt naming them, so nothing trades on records
-    that may be missing a fill."""
-    raw = db.get_state(PENDING_KEY)
-    pending = json.loads(raw) if raw else {}
-    if not pending:
-        return
-    unresolved = []
-    for cid, it in pending.items():
+def _book_recovered(cid: str, e: dict, filled: float, cost: float) -> None:
+    """Record a fill found by recovery, in the ledger the order was for."""
+    symbol, side = e["symbol"], e["side"]
+    if e.get("book") == "spec":
+        if side == "buy":
+            spec_sleeve.record_open(symbol, filled, cost, e.get("stop_pct"), e.get("tp_pct"))
+        else:
+            spec_sleeve.record_sell(symbol, filled, cost)
+    else:
+        db.update_position(symbol, side, filled, cost)
+        db.log_trade({"action": side, "amount_usd": cost, "btc_amount": filled,
+                      "success": True},
+                     {"action": side, "trade_usd": round(cost, 2), "confidence": 0.0,
+                      "reason": f"order {cid} recovered after an interruption",
+                      "recovered": True},
+                     {"symbol": symbol, "price": cost / filled})
+    db.log_event("order_recovered", f"{side} {symbol} {filled:.8g} for ${cost:.2f} ({cid})",
+                 data={"client_order_id": cid, "symbol": symbol, "side": side,
+                       "qty": filled, "usd": cost, "book": e.get("book")})
+
+
+def _recover_one(cid: str, e: dict) -> tuple[bool, str]:
+    """Settle one journal entry: (settled?, what happened)."""
+    symbol = e["symbol"]
+    order = executor.lookup_order(exchange, symbol, cid)       # raises → unsettled
+    if order is not None and not executor.is_final(order):
+        return False, f"still {order.get('status')} on {config.EXCHANGE_NAME}"
+    filled, cost = (executor.fill_amounts(exchange, order, symbol, e["side"])
+                    if order is not None else (0.0, 0.0))
+    if not executor.ensure_protected(exchange, symbol, e, filled,
+                                     cost / filled if filled else None):
+        return False, "its stop-loss is missing and couldn't be placed"
+    with db.atomic():
+        if executor.JOURNAL.drop(cid) and filled > 0:   # booked by nobody else
+            _book_recovered(cid, e, filled, cost)
+    if filled > 0:
+        return True, f"filled {filled:.8g} for ${cost:.2f} — now recorded"
+    return True, "never filled — nothing to record"
+
+
+def _recover_orders() -> tuple[list[str], list[str]]:
+    """Every journal entry: (settled lines, unsettled lines). An unsettled
+    entry is never deleted."""
+    done, unsettled = [], []
+    for cid, e in executor.JOURNAL.all().items():
+        what = f"{e.get('side')} {e.get('symbol')} order {cid}"
         try:
-            order = executor.lookup_order(exchange, it["symbol"], cid)
+            ok, note = _recover_one(cid, e)
         except Exception as exc:
-            unresolved.append(f"{it['side']} {it['symbol']} {cid} (couldn't check: {exc})")
-            continue
-        if order is not None:
-            unresolved.append(f"{it['side']} {it['symbol']} {cid} "
-                              f"({order.get('status')}, filled {order.get('filled')})")
-    db.set_state(PENDING_KEY, "{}")
-    if unresolved:
-        reason = "orders with unsettled outcomes: " + "; ".join(unresolved)
-        logger.error("%s — halted; check them on %s, then /start", reason, config.EXCHANGE_NAME)
-        db.log_event("order_unknown", reason[:200], "error", {"orders": unresolved})
-        _persist_halt(reason[:500])
+            ok, note = False, f"couldn't check it ({exc})"
+        (done if ok else unsettled).append(f"{what}: {note}")
+    return done, unsettled
+
+
+ORDERS_WAIT_SEC = 120
+
+
+async def _settle_orders() -> str | None:
+    """
+    Before trading starts (boot and every /start): let orders still being
+    placed finish, then settle every journal entry. Returns why trading must
+    not start — any entry left unsettled — or None.
+    """
+    if _inflight:
+        _, pending = await asyncio.wait(set(_inflight), timeout=ORDERS_WAIT_SEC)
+        if pending:
+            return "an order is still being placed — try again in a minute"
+    try:
+        done, unsettled = await asyncio.to_thread(_recover_orders)
+    except Exception as exc:
+        done, unsettled = [], [f"couldn't read the order journal ({exc})"]
+    for line in done:
+        logger.warning("Order journal: %s", line)
+    if done:
+        await notify("♻️ *Interrupted orders settled*\n" + _esc("\n".join(done)))
+    if not unsettled:
+        return None
+    reason = "unsettled orders: " + "; ".join(unsettled)
+    logger.error("%s — trading stays off", reason)
+    _persist_halt(reason[:500])          # the journal entry itself blocks every start too
+    try:
+        db.log_event("order_unknown", reason[:200], "error", {"orders": unsettled})
+    except Exception:
+        pass
+    return (reason + ". Trading stays off until they're settled: /start tries again; "
+            "/orders lists them.")
 
 
 async def _check_execution_health(result: dict, symbol: str):
@@ -358,26 +469,31 @@ async def _check_take_profit(exchange, snap: dict) -> bool:
     if not _trading_in(session):
         logger.info("Take-profit for %s not placed — the bot was stopped", base)
         return False
-    result = await asyncio.to_thread(executor.take_profit_sell, exchange, symbol, sell_qty,
-                                     pos["avg_entry"], price)
+
+    def tp_decision(r: dict) -> dict:
+        return {"action": "sell", "trade_usd": r["amount_usd"], "confidence": 1.0,
+                "risk": "low", "reason": f"Take-profit: position +{gain_pct:.2f}% vs avg entry"}
+
+    def book(r: dict) -> None:
+        if r["success"]:
+            db.update_position(symbol, "sell", r["btc_amount"], r["amount_usd"])
+            db.log_trade(r, tp_decision(r), snap)
+
+    result = await _dispatch(
+        lambda: executor.take_profit_sell(exchange, symbol, sell_qty, pos["avg_entry"], price,
+                                          guard=_guard(session)),
+        book)
     await _check_execution_health(result, symbol)
     await _warn_if_unprotected(result, symbol)   # a failed sell may have lost the stop
     if not result["success"]:
         logger.warning("Take-profit sell did not execute: %s", result.get("error"))
         return False
 
-    db.update_position(symbol, "sell", result["btc_amount"], result["amount_usd"])
-    base = symbol.split("/")[0]
     if result.get("partial"):
         left = sell_qty - result["btc_amount"]
         await notify(f"⚠️ {_esc(base)} take\\-profit filled only partly: "
                      f"{_esc(f'{left:.8g}')} {_esc(base)} still held"
                      + (", stop\\-loss put back on it" if result.get("reprotected_qty") else ""))
-    tp_decision = {
-        "action": "sell", "trade_usd": result["amount_usd"], "confidence": 1.0,
-        "risk": "low", "reason": f"Take-profit: position +{gain_pct:.2f}% vs avg entry",
-    }
-    db.log_trade(result, tp_decision, snap)
     db.log_event("take_profit",
                  f"{base} take-profit +{gain_pct:.2f}% (${result['amount_usd']:.2f})",
                  data={"symbol": symbol, "gain_pct": round(gain_pct, 2),
@@ -1369,17 +1485,21 @@ async def _run_asset_cycle(symbol: str, snap: dict | None = None) -> None:
         # Execute (executor has its own code-level safety checks; the
         # circuit-breaker sizing scale — and the size you chose — must reach
         # the EXECUTED amount)
-        result = await asyncio.to_thread(
-            executor.execute, exchange, decision, snap, port,
-            size_scale=_sizing_scale * float(user_scale), max_usd=max_usd)
-        if result.get("risk_data"):
-            decision["risk_data"] = result["risk_data"]
+        def book(r: dict) -> None:
+            if r.get("success") and decision["action"] in ("buy", "sell"):
+                db.update_position(symbol, decision["action"],
+                                   r.get("btc_amount", 0), r.get("amount_usd", 0))
+            if r.get("risk_data"):
+                decision["risk_data"] = r["risk_data"]
+            db.log_trade(r, decision, snap)
+
+        scale = _sizing_scale * float(user_scale)
+        result = await _dispatch(
+            lambda: executor.execute(exchange, decision, snap, port, size_scale=scale,
+                                     max_usd=max_usd, guard=_guard(session)),
+            book)
         await _check_execution_health(result, symbol)
         await _warn_if_unprotected(result, symbol)
-        if result.get("success") and decision["action"] in ("buy", "sell"):
-            db.update_position(symbol, decision["action"],
-                               result.get("btc_amount", 0), result.get("amount_usd", 0))
-        db.log_trade(result, decision, snap)
         # event names kept stable for report_generator / dashboard
         event = "trade" if symbol == config.SYMBOL else f"trade_{base.lower()}"
         db.log_event(event, f"{base} {decision['action'].upper()} ${decision['trade_usd']:.2f}",
@@ -1756,6 +1876,18 @@ async def _post_init(app: Application):
     Opt out with BOT_AUTO_START=false.
     """
     import os
+    # Settle interrupted orders on every boot, auto-start or not: fills are
+    # booked now, and one that can't be settled keeps trading off.
+    refusal = await _settle_orders()
+    if refusal:
+        logger.warning("Auto-start SUPPRESSED — %s", refusal)
+        try:
+            await app.bot.send_message(chat_id=config.TELEGRAM_CHAT_ID,
+                                       text=f"♻️ Bot process restarted, but trading stays OFF: "
+                                            f"{refusal}")
+        except Exception:
+            pass
+        return
     if os.getenv("BOT_AUTO_START", "true").lower() not in ("1", "true", "yes"):
         logger.info("Auto-start disabled (BOT_AUTO_START) — waiting for /start")
         return
@@ -1802,6 +1934,13 @@ async def cmd_start(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Bot is already running.")
         return
 
+    # Interrupted orders are settled first; one that can't be keeps trading off
+    # (and the halt in place) — /start can't override what the exchange did.
+    refusal = await _settle_orders()
+    if refusal:
+        await update.message.reply_text(f"⛔ Not started — {refusal}")
+        return
+
     # /start is the explicit human override that clears any durable halt
     try:
         if db.get_state("halted"):
@@ -1840,6 +1979,9 @@ async def cmd_stop(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         t.cancel()
     text = ("⛔ Bot stopped (WebSocket streams closed). Pending approvals will be "
             "refused if pressed.")
+    if _inflight:
+        text += ("\nAn order already on its way to the exchange can't be recalled: "
+                 "its fill will still be recorded.")
     if not saved:
         text += ("\n\n⚠️ The stop could NOT be saved to the database: if the bot "
                  "restarts it will start trading again. Check the database, or set "
@@ -2334,17 +2476,24 @@ async def _spec_open_flow(base: str, usd: float, stop_pct, tp_pct) -> None:
             await _say(f"⚠️ {base} not bought — {STOPPED_REASON}.")
             return
 
-        result = await asyncio.to_thread(executor.spec_buy, exchange, plan.symbol, plan.usd,
-                                         plan.price, plan.stop_pct, plan.stop_type,
-                                         _spec_existing_qty(plan.symbol))
+        existing = _spec_existing_qty(plan.symbol)
+
+        def book(r: dict) -> None:
+            if r["success"]:
+                spec_sleeve.record_open(plan.symbol, r["btc_amount"], r["amount_usd"],
+                                        plan.stop_pct, plan.tp_pct)
+
+        result = await _dispatch(
+            lambda: executor.spec_buy(exchange, plan.symbol, plan.usd, plan.price,
+                                      plan.stop_pct, plan.stop_type, existing,
+                                      guard=_guard(session), tp_pct=plan.tp_pct),
+            book)
         await _check_execution_health(result, plan.symbol)
         if not result["success"]:
             db.log_event("spec_trade", f"{plan.symbol} buy failed: {result.get('error')}",
                          "warning", {"symbol": plan.symbol, "usd": plan.usd})
             await _say(f"⚠️ Spec buy of {plan.symbol} failed: {result.get('error')}")
             return
-        spec_sleeve.record_open(plan.symbol, result["btc_amount"], result["amount_usd"],
-                                plan.stop_pct, plan.tp_pct)
     db.log_event("spec_trade", f"{plan.symbol} BUY ${result['amount_usd']:.2f}",
                  data={"symbol": plan.symbol, "action": "buy", "usd": result["amount_usd"],
                        "qty": result["btc_amount"], "price": result.get("fill_price"),
@@ -2411,15 +2560,23 @@ async def _spec_sell(symbol: str, pos: dict, qty: float, price: float, reason: s
             price, qty = fresh, min(qty, held)
         qty = min(qty, pos["qty"])
         avg = pos["cost"] / pos["qty"] if pos["qty"] else price
-        result = await asyncio.to_thread(executor.take_profit_sell, exchange, symbol, qty,
-                                         avg, price)
+        booked = {"pnl": 0.0}
+
+        def book(r: dict) -> None:   # only what actually filled leaves the ledger
+            if r["success"]:
+                booked["pnl"] = spec_sleeve.record_sell(symbol, r["btc_amount"],
+                                                        r["amount_usd"])
+
+        # no guard: closing a spec position reduces risk and works while stopped
+        result = await _dispatch(
+            lambda: executor.take_profit_sell(exchange, symbol, qty, avg, price, book="spec"),
+            book)
         await _check_execution_health(result, symbol)
         await _warn_if_unprotected(result, symbol)   # a failed/partial sell may lose the stop
         if not result["success"]:
             await _say(f"⚠️ Spec sell of {symbol} failed: {result.get('error')}")
             return False
-        # only what actually filled leaves the ledger
-        pnl = spec_sleeve.record_sell(symbol, result["btc_amount"], result["amount_usd"])
+        pnl = booked["pnl"]
     db.log_event("spec_trade", f"{symbol} SELL ${result['amount_usd']:.2f} ({reason})",
                  data={"symbol": symbol, "action": "sell", "usd": result["amount_usd"],
                        "qty": result["btc_amount"], "pnl": round(pnl, 2), "reason": reason,
@@ -2576,16 +2733,23 @@ async def _take_suggestion(sugg, plan, base: str, usd: float, scale: float,
         await _say(f"⚠️ {plan.symbol} not bought — {STOPPED_REASON}.")
         return
 
-    result = await asyncio.to_thread(executor.spec_buy, exchange, fresh.symbol, fresh.usd,
-                                     fresh.price, fresh.stop_pct, fresh.stop_type,
-                                     _spec_existing_qty(fresh.symbol))
+    existing = _spec_existing_qty(fresh.symbol)
+
+    def book(r: dict) -> None:
+        if r["success"]:
+            spec_sleeve.record_open(fresh.symbol, r["btc_amount"], r["amount_usd"],
+                                    fresh.stop_pct, fresh.tp_pct)
+
+    result = await _dispatch(
+        lambda: executor.spec_buy(exchange, fresh.symbol, fresh.usd, fresh.price,
+                                  fresh.stop_pct, fresh.stop_type, existing,
+                                  guard=_guard(session), tp_pct=fresh.tp_pct),
+        book)
     await _check_execution_health(result, fresh.symbol)
     if not result["success"]:
         spec_suggest.mark(sugg.id, "failed", decided_at=int(time.time()), reason=result.get("error"))
         await _say(f"⚠️ Spec buy of {fresh.symbol} failed: {result.get('error')}")
         return
-    spec_sleeve.record_open(fresh.symbol, result["btc_amount"], result["amount_usd"],
-                            fresh.stop_pct, fresh.tp_pct)
     spec_suggest.mark(sugg.id, "taken", decided_at=int(time.time()),
                       usd=round(result["amount_usd"], 2), scale=scale)
     db.log_event("spec_trade", f"{fresh.symbol} BUY ${result['amount_usd']:.2f} (suggested)",
@@ -2754,6 +2918,7 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         "/risk     — view or change your risk limits\n"
         "/universe — coins the bot may trade, and which it analysed last cycle\n"
         "/spec     — speculative sleeve: your own risky trades, own budget\n"
+        "/orders   — interrupted orders that keep trading off\n"
         "/analyze  — run an immediate analysis\n"
         "/history  — last 5 trades with outcomes\n"
         "/lessons  — lessons Claude has self-learned\n"
@@ -2772,6 +2937,44 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         "/help     — this message",
         parse_mode="Markdown",
     )
+
+
+async def cmd_orders(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/orders — the order journal's unsettled entries (each keeps trading
+    off). /orders drop CID — forget one you've settled by hand (stopped only)."""
+    if not _auth(update):
+        return
+    args = list(ctx.args or [])
+    if args[:1] == ["drop"]:
+        if len(args) != 2:
+            await _say("Usage: /orders drop <order id>")
+            return
+        if bot_active:
+            await _say("Send /stop first.")
+            return
+        if await asyncio.to_thread(executor.JOURNAL.drop, args[1]):
+            db.log_event("order_dropped", f"journal entry {args[1]} dropped by you", "warning",
+                         {"client_order_id": args[1]})
+            await _say(f"Dropped {args[1]}. Nothing was recorded for it: if it filled, the "
+                       f"bot's records are missing that fill. /start when ready.")
+        else:
+            await _say(f"No unsettled order {args[1]}.")
+        return
+    try:
+        entries = await asyncio.to_thread(executor.JOURNAL.all)
+    except Exception as exc:
+        await _say(f"⚠️ Couldn't read the order journal: {exc}")
+        return
+    if not entries:
+        await _say("No interrupted orders.")
+        return
+    lines = [f"• {cid}: {e.get('side')} {e.get('symbol')} "
+             f"({time.strftime('%Y-%m-%d %H:%M', time.localtime(e.get('ts', 0)))})"
+             for cid, e in entries.items()]
+    await _say("Interrupted orders — /start looks each up and records it:\n" + "\n".join(lines)
+               + f"\n\nIf one can't be settled, check it on {config.EXCHANGE_NAME} by its id; "
+                 "once its fill is in the records by hand (or it never filled), "
+                 "/orders drop <id>.")
 
 
 # ── Entry point ────────────────────────────────────────────────────────────
@@ -2793,20 +2996,21 @@ def main():
 
     db.init()
     try:
-        refused = account.check()       # one database, one trading account
+        exchange = md.get_exchange()
+    except RuntimeError as exc:         # e.g. TESTNET=true on Binance.US
+        logger.error("%s", exc)
+        sys.exit(1)
+    try:
+        refused = account.check(exchange)   # one database, one trading account
     except Exception as exc:
         refused = f"couldn't check which account this database belongs to ({exc})"
     if refused:
         logger.error("Not starting: %s", refused)
         sys.exit(1)
     risk_settings.load()   # /risk overrides survive restarts
-    try:
-        exchange = md.get_exchange()
-    except RuntimeError as exc:         # e.g. TESTNET=true on Binance.US
-        logger.error("%s", exc)
-        sys.exit(1)
-    executor.PENDING_HOOK = _persist_pending   # every order's intent is saved first
-    _reconcile_pending()                        # settle any left from a crash or halt
+    # Every order is journaled in the database before its first side effect;
+    # interrupted ones are settled before trading starts (_settle_orders).
+    executor.JOURNAL = order_journal.DbJournal()
 
     logger.info(
         "Exchange: %s %s | Symbol: %s | Interval: %dh",
@@ -2842,6 +3046,7 @@ def main():
     tg_app.add_handler(CommandHandler("risk",      cmd_risk))
     tg_app.add_handler(CommandHandler("universe",  cmd_universe))
     tg_app.add_handler(CommandHandler("spec",      cmd_spec))
+    tg_app.add_handler(CommandHandler("orders",    cmd_orders))
     tg_app.add_handler(CommandHandler("help",      cmd_help))
     tg_app.add_handler(CallbackQueryHandler(handle_callback))
 

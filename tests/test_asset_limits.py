@@ -96,7 +96,7 @@ class FakeEx:
 
     def create_market_buy_order_with_cost(self, symbol, cost, params=None):
         self.bought.append((symbol, cost / 2500.0))
-        return {"filled": cost / 2500.0, "cost": cost}
+        return {"status": "closed", "filled": cost / 2500.0, "cost": cost}
 
     def fetch_open_orders(self, symbol):
         return []

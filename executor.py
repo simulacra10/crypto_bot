@@ -36,16 +36,25 @@ def _client_id(kind: str) -> str:
     return f"{ORDER_TAG}-{kind}-{uuid.uuid4().hex[:20]}"
 
 
-# ── Order outcomes ───────────────────────────────────────────────────────────
-# A market order's outcome must be KNOWN before any ledger, budget or stop is
-# changed. An error is not proof the order failed: a timeout or server error
-# can come back after the exchange executed it, and a response without
-# `filled` says nothing about the fill. So every market order gets its own
-# tagged client id, recorded as pending BEFORE it is sent (PENDING_HOOK
-# persists it; if that fails the order isn't sent), and anything short of a
-# definite rejection is settled by looking the order up by that id. If it
-# still can't be settled the caller gets OrderOutcomeUnknown — main halts and
-# reports it, and the pending record lets the next start check it again.
+# ── Order journal and outcomes ───────────────────────────────────────────────
+# A market order's fill must reach the bot's records exactly once, whatever
+# happens in between: a timeout that comes back after the exchange executed
+# the order, a crash, a database error, /stop cancelling the cycle.
+#
+#   1. Before the FIRST side effect — for a sell that's cancelling the
+#      protective stop — the operation is written to JOURNAL under its client
+#      id, with the stops it will cancel. If that write fails, nothing is done.
+#   2. The order is sent with that id. Anything short of a definite rejection
+#      is settled by looking the order up until it reaches a final status;
+#      if it can't be, the caller gets OrderOutcomeUnknown and the entry stays.
+#   3. A fill is returned with result["journal_id"]: main applies it to the
+#      ledger and deletes the entry in ONE database transaction. An order that
+#      didn't fill deletes its entry here, once its stops are back.
+#
+# An entry still in the journal is therefore an order whose fill was never
+# recorded (or whose position may have lost its stop): recovery looks it up,
+# restores protection, books it and only then deletes it. Trading doesn't
+# start while any entry is unsettled.
 
 class OrderOutcomeUnknown(Exception):
     """The exchange may or may not have executed this order."""
@@ -55,37 +64,78 @@ class OrderOutcomeUnknown(Exception):
         super().__init__(f"{side} {symbol} order {cid}: outcome unknown ({cause})")
 
 
+class Halted(Exception):
+    """The bot stopped before the order was sent: nothing was placed."""
+
+
+class JournalError(Exception):
+    """The operation couldn't be journaled, so it wasn't started."""
+
+
+NOT_SENT = (Halted, JournalError)       # nothing reached the exchange
+
+
 # Definite rejections: the exchange refused the order, nothing was placed.
 _REJECTED = (ccxt.InsufficientFunds, ccxt.InvalidOrder, ccxt.BadSymbol, ccxt.BadRequest,
              ccxt.AuthenticationError, ccxt.PermissionDenied, ccxt.NotSupported,
-             ccxt.ArgumentsRequired, ccxt.AccountSuspended)
+             ccxt.ArgumentsRequired, ccxt.AccountSuspended, Halted)
 
-PENDING: dict[str, dict] = {}       # client id → intent, until its outcome is known
-PENDING_HOOK = None                 # main: persists PENDING (raises if it can't)
+# ccxt's unified statuses: Binance FILLED → closed, CANCELED → canceled,
+# EXPIRED / EXPIRED_IN_MATCH → expired, REJECTED → rejected. NEW and
+# PARTIALLY_FILLED are "open": the fill can still grow.
+TERMINAL = frozenset({"closed", "canceled", "cancelled", "expired", "rejected"})
+
+
+class MemoryJournal:
+    """The journal's interface. main swaps in order_journal.DbJournal (one
+    bot_state row per entry); this in-memory one serves tests and tools."""
+
+    def __init__(self):
+        self._entries: dict[str, dict] = {}
+
+    def put(self, cid: str, entry: dict) -> None:
+        self._entries[cid] = dict(entry)
+
+    def drop(self, cid: str) -> bool:
+        """Delete the entry; True if it was there (the caller now owns it)."""
+        return self._entries.pop(cid, None) is not None
+
+    def all(self) -> dict[str, dict]:
+        return {k: dict(v) for k, v in self._entries.items()}
+
+
+JOURNAL = MemoryJournal()
 LOOKUP_TRIES = 3
 _sleep = time.sleep
 
 
-def _pending_changed():
-    if PENDING_HOOK is not None:
-        PENDING_HOOK(dict(PENDING))
+def _check(guard) -> None:
+    """guard: the caller's "may this order still go out?" — checked in this
+    worker thread right before the exchange is touched, so a /stop that
+    lands after the caller's last check still stops the order."""
+    if guard is not None and not guard():
+        raise Halted("the bot was stopped before the order was sent")
 
 
-def _pending_add(cid: str, intent: dict):
-    PENDING[cid] = intent
+def _begin(symbol: str, side: str, guard, **fields) -> str:
+    """Journal an operation before its first side effect; return its client
+    id. Raises (and does nothing) if stopped or if the entry can't be saved."""
+    _check(guard)
+    cid = _client_id(side)
     try:
-        _pending_changed()
-    except Exception:
-        PENDING.pop(cid, None)
-        raise
+        JOURNAL.put(cid, {"symbol": symbol, "side": side, "ts": int(time.time()), **fields})
+    except Exception as exc:
+        raise JournalError(f"couldn't journal the {side} {symbol} order, so it wasn't "
+                           f"sent: {exc}") from exc
+    return cid
 
 
-def _pending_done(cid: str):
-    if PENDING.pop(cid, None) is not None:
-        try:
-            _pending_changed()
-        except Exception as exc:     # the order is settled; a stale record is re-checked later
-            logger.warning("Couldn't clear pending order %s: %s", cid, exc)
+def _end(cid: str) -> None:
+    """The operation left nothing to book or protect: close its entry."""
+    try:
+        JOURNAL.drop(cid)
+    except Exception as exc:        # recovery finds it not filled and closes it then
+        logger.warning("Couldn't close journal entry %s: %s", cid, exc)
 
 
 def lookup_order(exchange, symbol: str, cid: str) -> dict | None:
@@ -106,16 +156,20 @@ def lookup_order(exchange, symbol: str, cid: str) -> dict | None:
     return None
 
 
-def _submit(exchange, symbol: str, side: str, place) -> dict:
-    """Send a market order through `place(params)` with a tagged client id,
-    and return it with a known `filled`. Raises the exchange's error if it
-    definitely wasn't placed, OrderOutcomeUnknown if that can't be told."""
-    cid = _client_id(side)
-    _pending_add(cid, {"symbol": symbol, "side": side, "ts": int(time.time())})
+def is_final(order) -> bool:
+    return (isinstance(order, dict) and order.get("status") in TERMINAL
+            and order.get("filled") is not None)
+
+
+def _submit(exchange, symbol: str, side: str, cid: str, place, guard=None) -> dict:
+    """Send the journaled order `cid` through `place(params)` and return it
+    in a final status, with its fill. Raises the exchange's error (or Halted)
+    if it definitely wasn't placed, OrderOutcomeUnknown if that can't be
+    told. The journal entry is left to the caller either way."""
+    _check(guard)                       # the last moment before the wire
     try:
         order = place({"newClientOrderId": cid})
     except _REJECTED:
-        _pending_done(cid)
         raise
     except Exception as exc:
         logger.warning("%s %s order %s: %s — looking it up", side, symbol, cid, exc)
@@ -124,17 +178,90 @@ def _submit(exchange, symbol: str, side: str, place) -> dict:
         except Exception as look_exc:
             raise OrderOutcomeUnknown(cid, symbol, side, exc) from look_exc
         if order is None:               # never reached the book
-            _pending_done(cid)
             raise
-    if not isinstance(order, dict) or order.get("filled") is None:
+    for attempt in range(LOOKUP_TRIES):
+        if is_final(order):
+            return order
+        if attempt:
+            _sleep(1.5 * attempt)
         try:
             order = lookup_order(exchange, symbol, cid) or order
         except Exception as exc:
             logger.warning("Order %s lookup failed: %s", cid, exc)
-        if not isinstance(order, dict) or order.get("filled") is None:
-            raise OrderOutcomeUnknown(cid, symbol, side, "no fill amount reported")
-    _pending_done(cid)
-    return order
+    if is_final(order):
+        return order
+    status = order.get("status") if isinstance(order, dict) else None
+    raise OrderOutcomeUnknown(cid, symbol, side,
+                              f"still {status}" if status else "no final status reported")
+
+
+def fill_amounts(exchange, order: dict, symbol: str, side: str | None = None) -> tuple[float, float]:
+    """(coins, USDT) an order moved, as the ledger records them: a buy's
+    coins net of a fee taken in the coin. A looked-up order carries no fees,
+    so they're read from the order's trades (best effort)."""
+    filled = float(order.get("filled") or 0)
+    if filled <= 0:
+        return 0.0, 0.0
+    cost = float(order.get("cost") or filled * float(order.get("average") or 0))
+    if (side or order.get("side")) == "sell":
+        return filled, cost
+    fee = _base_fee(order, symbol)
+    if not fee and not (order.get("fees") or order.get("fee")) and order.get("id"):
+        try:
+            trades = exchange.fetch_my_trades(symbol, params={"orderId": order["id"]})
+            fee = sum(_base_fee(t, symbol) for t in trades if str(t.get("order")) == str(order["id"]))
+        except Exception as exc:
+            logger.debug("Fee lookup for order %s failed: %s", order.get("id"), exc)
+    return max(filled - fee, 0.0), cost
+
+
+def _protect_list(orders: list[dict]) -> list[dict]:
+    """What _restore_orders needs to put cancelled stops back (JSON-safe)."""
+    out = []
+    for o in orders:
+        info = o.get("info") or {}
+        out.append({"id": o.get("id"), "side": o.get("side"),
+                    "type": info.get("type") or str(o.get("type") or "").upper(),
+                    "amount": o.get("amount"), "remaining": o.get("remaining"),
+                    "stopPrice": o.get("stopPrice") or o.get("triggerPrice")
+                    or info.get("stopPrice"),
+                    "price": o.get("price")})
+    return out
+
+
+def has_bot_stop(exchange, symbol: str) -> bool:
+    return any(is_bot_order(o) and o.get("side") == "sell"
+               for o in exchange.fetch_open_orders(symbol))
+
+
+def ensure_protected(exchange, symbol: str, entry: dict, filled: float,
+                     avg_price: float | None) -> bool:
+    """Recovery: after an interrupted operation, make sure what's held on
+    `symbol` has the stop it had (a sell) or was to get (a buy). False if
+    a stop is missing and couldn't be placed."""
+    base = symbol.split("/")[0]
+    held = _held_total(exchange, base)
+    if held is None:
+        raise RuntimeError(f"couldn't read the {base} balance")
+    price = avg_price or entry.get("price") or 0
+    if held <= 0 or (price and held * price < _min_notional(exchange, symbol)):
+        return True                     # nothing (sellable) left to protect
+    if has_bot_stop(exchange, symbol):
+        return True
+    if entry["side"] == "sell":
+        protect = entry.get("protect") or []
+        return not protect or _restore_orders(exchange, symbol, protect, max_amount=held)
+    if filled <= 0:
+        return True                     # a buy that didn't fill changed nothing
+    stop = entry.get("stop_price")
+    if not stop and entry.get("stop_pct") is not None and avg_price:
+        stop = avg_price * (1 - float(entry["stop_pct"]))
+    if not stop:
+        return True                     # no stop was asked for
+    exits = _place_exit_orders(exchange, symbol, _amount_to_precision(exchange, symbol, held),
+                               float(stop), stop_type=entry.get("stop_type") or "STOP_LOSS_LIMIT",
+                               limit_gap=float(entry.get("limit_gap") or 0.001))
+    return bool(exits.get("stop_protected"))
 
 
 def _held_total(exchange, base: str) -> float | None:
@@ -161,22 +288,80 @@ def _filled_qty(order: dict) -> float:
     return float(filled)
 
 
-def _market_buy(exchange: ccxt.binance, symbol: str, usd: float, price: float) -> tuple:
+def _market_buy(exchange: ccxt.binance, symbol: str, usd: float, price: float,
+                guard=None, **journal) -> tuple:
     """
     Market-buy by QUOTE amount (Binance quoteOrderQty): spend at most `usd`
     whatever the price does between the decision and the fill. Buying a base
     quantity worked out from an earlier price could spend more than approved.
-    Returns (filled_qty, spent_usd, order). Raises if nothing filled.
+    Journaled first (`journal`: what recovery needs to book it and give it
+    its stop). Returns (filled_qty, spent_usd, order, journal id); raises if
+    nothing filled — the entry stays only if the outcome is unknown.
     """
     cost = math.floor(usd * 100) / 100
-    order = _submit(exchange, symbol, "buy",
-                    lambda p: exchange.create_market_buy_order_with_cost(symbol, cost, p))
+    cid = _begin(symbol, "buy", guard, cost=cost, price=price, **journal)
+    try:
+        order = _submit(exchange, symbol, "buy", cid,
+                        lambda p: exchange.create_market_buy_order_with_cost(symbol, cost, p),
+                        guard)
+    except OrderOutcomeUnknown:
+        raise
+    except Exception:
+        _end(cid)
+        raise
     filled = _filled_qty(order)
     if filled <= 0:
+        _end(cid)
         raise RuntimeError(f"buy of ${cost:.2f} {symbol} did not fill "
                            f"(status {order.get('status')})")
     spent = float(order.get("cost") or filled * price)
-    return max(filled - _base_fee(order, symbol), 0.0), spent, order
+    return max(filled - _base_fee(order, symbol), 0.0), spent, order, cid
+
+
+def _market_sell(exchange: ccxt.binance, symbol: str, qty: float, price: float,
+                 result: dict, guard=None, **journal) -> tuple:
+    """
+    Release the bot's stop on `symbol` (it locks the coins) and market-sell
+    `qty`. The sell is journaled BEFORE the stop is cancelled, with the stop
+    itself, so a crash in between leaves recovery what it needs to put it
+    back. If the sell doesn't fill, the stop is restored here (result
+    ["stop_lost"] if it can't be) and the entry closed once it is. Returns
+    (order, journal id, cancelled orders); raises if nothing was sold.
+    """
+    base = symbol.split("/")[0]
+    try:
+        resting = [o for o in exchange.fetch_open_orders(symbol) if is_bot_order(o)]
+    except Exception as exc:
+        logger.debug("Could not list open orders for %s: %s", symbol, exc)
+        resting = []
+    cid = _begin(symbol, "sell", guard, qty=qty, price=price,
+                 protect=_protect_list(resting), **journal)
+    cancelled = _cancel(exchange, symbol, resting)
+
+    def put_back(max_amount=None) -> None:
+        if cancelled and not _restore_orders(exchange, symbol, cancelled, max_amount=max_amount):
+            result["stop_lost"] = True
+
+    result["submitted"] = True
+    try:
+        order = _submit(exchange, symbol, "sell", cid,
+                        lambda p: exchange.create_market_sell_order(symbol, qty, p), guard)
+    except OrderOutcomeUnknown as e:
+        result["outcome_unknown"] = e.cid
+        put_back(_held_total(exchange, base))     # a stop only over what's still held
+        raise
+    except Exception:
+        put_back()
+        if not result.get("stop_lost"):
+            _end(cid)                   # nothing sold, the stop is back
+        raise
+    if _filled_qty(order) <= 0:
+        put_back()
+        if not result.get("stop_lost"):
+            _end(cid)
+        raise RuntimeError(f"sell of {qty:.8g} {base} did not fill "
+                           f"(status {order.get('status')})")
+    return order, cid, cancelled
 
 
 def _base_fee(order: dict, symbol: str) -> float:
@@ -190,6 +375,18 @@ def _base_fee(order: dict, symbol: str) -> float:
     fees = order.get("fees") or ([order["fee"]] if order.get("fee") else [])
     return sum(float(f.get("cost") or 0) for f in fees
                if isinstance(f, dict) and f.get("currency") == base)
+
+
+def _cancel(exchange: ccxt.binance, symbol: str, orders: list[dict]) -> list[dict]:
+    """Cancel these (the bot's) orders; return the ones actually cancelled."""
+    cancelled = []
+    for o in orders:
+        try:
+            exchange.cancel_order(o["id"], symbol)
+            cancelled.append(o)
+        except Exception as exc:
+            logger.debug("Could not cancel order %s: %s", o.get("id"), exc)
+    return cancelled
 
 
 def _cancel_open_orders(exchange: ccxt.binance, symbol: str) -> list[dict]:
@@ -376,7 +573,7 @@ def _min_notional(exchange: ccxt.binance, symbol: str) -> float:
 
 def spec_buy(exchange: ccxt.binance, symbol: str, usd: float, price: float,
              stop_pct: float | None, stop_type: str | None,
-             existing_qty: float = 0.0) -> dict:
+             existing_qty: float = 0.0, guard=None, tp_pct: float | None = None) -> dict:
     """
     Speculative-sleeve buy: market-buy `usd` worth of `symbol` (by quote
     amount, so it never spends more), then (optionally) a stop `stop_pct`
@@ -388,6 +585,9 @@ def spec_buy(exchange: ccxt.binance, symbol: str, usd: float, price: float,
     the new stop cancels the old one, so the new stop covers the WHOLE
     position (old + new, capped at what's held) — it used to cover only the
     new fill, leaving the earlier buy without a stop.
+
+    guard: checked right before the order is sent (see _check). tp_pct is
+    only journaled, so recovery can book the position with its exits.
     """
     base = symbol.split("/")[0]
     result = {"action": "buy", "amount_usd": 0.0, "btc_amount": 0.0, "order": None,
@@ -405,13 +605,17 @@ def spec_buy(exchange: ccxt.binance, symbol: str, usd: float, price: float,
 
     try:
         result["submitted"] = True
-        filled, cost, order = _market_buy(exchange, symbol, usd, price)
+        filled, cost, order, cid = _market_buy(
+            exchange, symbol, usd, price, guard, book="spec", stop_pct=stop_pct,
+            stop_type=stop_type, tp_pct=tp_pct, limit_gap=config.SPEC_STOP_LIMIT_GAP)
         fill_price = cost / filled if filled else price
         result.update(success=True, amount_usd=cost, btc_amount=filled, order=order,
-                      fill_price=fill_price)
+                      fill_price=fill_price, journal_id=cid)
         logger.info("SPEC BUY %.8g %s for $%.2f @ $%.8g", filled, base, cost, fill_price)
     except Exception as e:
         result["error"] = str(e)
+        if isinstance(e, NOT_SENT):
+            result["submitted"] = False
         if isinstance(e, OrderOutcomeUnknown):
             result["outcome_unknown"] = e.cid
         logger.error("Spec buy %s failed: %s", symbol, e)
@@ -439,12 +643,13 @@ def spec_buy(exchange: ccxt.binance, symbol: str, usd: float, price: float,
 
 
 def take_profit_sell(exchange: ccxt.binance, symbol: str, qty: float,
-                     avg_entry: float, price: float) -> dict:
+                     avg_entry: float, price: float, guard=None, book: str = "core") -> dict:
     """
     Market-sell the whole position to REALISE a gain (bot-managed take-profit).
     Cancels any resting stop order first so it isn't orphaned. Separate from
     execute()'s "sell" path, which only trims 10% — take-profit banks the
     full position and goes flat, matching the round-trip the backtest models.
+    Also closes spec positions (book="spec": the ledger recovery books it to).
     """
     base = symbol.split("/")[0]
     result = {
@@ -468,37 +673,23 @@ def take_profit_sell(exchange: ccxt.binance, symbol: str, qty: float,
                            f"minimum ${min_notional:.2f}")  # caller logs it
         return result
 
-    # Cancel the resting stop-loss: it locks the coins (the sell would fail
-    # for insufficient balance) and would be orphaned once we're flat.
-    cancelled = _cancel_open_orders(exchange, symbol)
-
+    # The resting stop-loss locks the coins (the sell would fail for
+    # insufficient balance) and would be orphaned once we're flat:
+    # _market_sell journals the sell, then releases it.
     try:
-        result["submitted"] = True
-        order = _submit(exchange, symbol, "sell",
-                        lambda p: exchange.create_market_sell_order(symbol, qty, p))
+        order, cid, cancelled = _market_sell(exchange, symbol, qty, price, result, guard,
+                                             book=book)
     except Exception as e:
         result["error"] = str(e)
+        if isinstance(e, NOT_SENT) or not result.get("submitted"):
+            result["submitted"] = False
         logger.error("Take-profit sell failed: %s", e)
-        # put the stop back — on an unknown outcome, only over what's still held
-        held = None
-        if isinstance(e, OrderOutcomeUnknown):
-            result["outcome_unknown"] = e.cid
-            held = _held_total(exchange, base)
-        if cancelled and not _restore_orders(exchange, symbol, cancelled, max_amount=held):
-            result["stop_lost"] = True
         return result
 
     filled_qty = _filled_qty(order)
-    if filled_qty <= 0:
-        result["error"] = f"sell of {qty:.8g} {base} did not fill (status {order.get('status')})"
-        logger.error("Take-profit: %s", result["error"])
-        if cancelled and not _restore_orders(exchange, symbol, cancelled):
-            result["stop_lost"] = True
-        return result
-
     filled_usd = float(order.get("cost") or filled_qty * price)
     result.update({"success": True, "amount_usd": filled_usd,
-                   "btc_amount": filled_qty, "order": order})
+                   "btc_amount": filled_qty, "order": order, "journal_id": cid})
     gain = (price / avg_entry - 1) * 100 if avg_entry > 0 else 0.0
     logger.info(
         "TAKE-PROFIT: sold %.6f %s @ $%.0f (avg entry $%.0f, +%.2f%%) for $%.2f",
@@ -557,7 +748,7 @@ def _sized_amount(action: str, decision: dict, recommended_usd: float,
 
 def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
             portfolio: dict, size_scale: float = 1.0, dry_run: bool = False,
-            max_usd: float | None = None) -> dict:
+            max_usd: float | None = None, guard=None) -> dict:
     """
     Size and (unless dry_run) place a market order + bracket exits.
 
@@ -569,6 +760,8 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
     order that WOULD be submitted (planned_usd / planned_qty), without
     touching the exchange. Used to show the true executed size in the LIVE
     confirmation prompt, so the number you approve matches what fills.
+
+    guard: checked in this thread right before an order is sent (see _check).
     """
     action = decision["action"]
     confidence = decision.get("confidence", 0.5)
@@ -674,10 +867,12 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
         try:
             result["submitted"] = True
             # by quote amount: spends at most `amount` whatever the price does
-            filled_qty, filled_usd, order = _market_buy(exchange, symbol, amount, price)
+            filled_qty, filled_usd, order, cid = _market_buy(
+                exchange, symbol, amount, price, guard, book="core",
+                stop_price=risk.stop_loss_price or None)
             result.update({
                 "success": True, "amount_usd": filled_usd,
-                "btc_amount": filled_qty, "order": order,
+                "btc_amount": filled_qty, "order": order, "journal_id": cid,
             })
             logger.info(
                 "BUY %.6f %s for $%.2f @ $%.0f | SL=$%.0f TP=$%.0f R:R=%.1f",
@@ -705,6 +900,8 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
 
         except Exception as e:
             result["error"] = str(e)
+            if isinstance(e, NOT_SENT):
+                result["submitted"] = False
             if isinstance(e, OrderOutcomeUnknown):
                 result["outcome_unknown"] = e.cid
             logger.error("BUY failed: %s", e)
@@ -755,33 +952,17 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
             result.update({"planned_usd": sell_usd, "planned_qty": btc_qty, "success": True})
             return result
 
-        # Our resting stop locks the whole position — release it first or the
-        # sell fails for insufficient balance. Restored below if the sell fails;
-        # on success a new stop for the remainder replaces it.
-        cancelled = _cancel_open_orders(exchange, symbol)
+        # Our resting stop locks the whole position — _market_sell journals
+        # the trim, releases the stop and puts it back if the sell fails; on
+        # success a new stop for the remainder replaces it.
         try:
-            result["submitted"] = True
-            try:
-                order = _submit(exchange, symbol, "sell",
-                                lambda p: exchange.create_market_sell_order(symbol, btc_qty, p))
-            except Exception as e:
-                held = None
-                if isinstance(e, OrderOutcomeUnknown):
-                    held = _held_total(exchange, base)   # stop only over what's held
-                if cancelled and not _restore_orders(exchange, symbol, cancelled,
-                                                     max_amount=held):
-                    result["stop_lost"] = True
-                raise
+            order, cid, _ = _market_sell(exchange, symbol, btc_qty, price, result, guard,
+                                         book="core")
             filled_qty = _filled_qty(order)
-            if filled_qty <= 0:
-                if cancelled and not _restore_orders(exchange, symbol, cancelled):
-                    result["stop_lost"] = True
-                raise RuntimeError(f"sell of {btc_qty:.8g} {base} did not fill "
-                                   f"(status {order.get('status')})")
             filled_usd = float(order.get("cost") or filled_qty * price)
             result.update({
                 "success": True, "amount_usd": filled_usd,
-                "btc_amount": filled_qty, "order": order,
+                "btc_amount": filled_qty, "order": order, "journal_id": cid,
             })
             # The risk manager sizes stops for the ACTION, so a "sell" gets a
             # short-side stop ABOVE price. On this long-only spot bot a sell
@@ -807,8 +988,8 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
 
         except Exception as e:
             result["error"] = str(e)
-            if isinstance(e, OrderOutcomeUnknown):
-                result["outcome_unknown"] = e.cid
+            if isinstance(e, NOT_SENT) or not result.get("submitted"):
+                result["submitted"] = False
             logger.error("SELL failed: %s", e)
 
     else:  # hold
