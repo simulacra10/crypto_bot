@@ -353,6 +353,14 @@ TESTNET=true
 4. Restart: `sudo systemctl restart crypto-bot`
 5. Every trade now requires your Telegram ✅ approval before executing
 
+### Rolling out alt coins
+
+1. **Testnet first.** Binance's spot testnet lists only some pairs: the start message and `/universe` show which universe coins it can trade. Let it run a few days and check `/status` (per-coin positions) and `/performance` (per-coin record).
+2. **Live with 3–4 coins.** Trim `config.UNIVERSE` to BTC, ETH and one or two alts for the first live weeks. Alts trade $6–8 and hold at most 15% of the portfolio each, and the bot holds at most `MAX_OPEN_POSITIONS` (4) coins at once.
+3. **Review after ~30 alt trades.** When `ALT_REVIEW_TRADES` (30) alt trades have an outcome, the bot sends their per-coin record once. Widen the universe only if the alts are holding their own.
+
+If "pay fees with BNB" is on in your Binance account, fees come out of your BNB balance and a BNB position slowly shrinks below what the bot has recorded. Turn it off, or leave BNB out of the universe.
+
 ---
 
 ## 📁 Project Structure

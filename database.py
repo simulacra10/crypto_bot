@@ -237,13 +237,19 @@ def log_trade(result: dict, decision: dict, snapshot: dict) -> str:
     return str(row_id)
 
 
-def get_recent_trades(n: int = 5) -> list[dict]:
+def get_recent_trades(n: int = 5, actionable: bool = False) -> list[dict]:
+    """
+    Newest first. actionable=True keeps only executed buys/sells: windows
+    that judge trading (Kelly, the loss streak, analytics) must use it, or
+    the holds every analysed coin logs each cycle push real trades out.
+    """
     # price_after_4h + market are needed for per-trade P&L (win rate, Kelly,
     # analytics) and per-asset breakdown — see trade_pnl.decision_pnl_pct.
+    where = "WHERE action IN ('buy', 'sell') AND success = 1" if actionable else ""
     rows = _execute(
-        """SELECT id, created_at, action, amount_usd, price, success, error,
+        f"""SELECT id, created_at, action, amount_usd, price, success, error,
                   outcome, price_after_4h, decision, market
-           FROM trades ORDER BY created_at DESC LIMIT %s""",
+           FROM trades {where} ORDER BY created_at DESC LIMIT %s""",
         (n,),
         fetch="all",
     )
@@ -289,6 +295,15 @@ def update_trade_outcome(trade_id: str, outcome: str, price_after: float):
                   lesson_generated = %s WHERE id = %s""",
         (outcome, price_after, 1 if outcome == "wrong" else 0, trade_id),
     )
+
+
+def count_holds(since: datetime | None = None) -> int:
+    """Hold decisions logged (since `since`, else ever)."""
+    row = _execute(
+        "SELECT COUNT(*) AS n FROM trades WHERE action = 'hold'"
+        + (" AND created_at >= %s" if since else ""),
+        (since,) if since else (), fetch="one")
+    return int(row["n"]) if row else 0
 
 
 def get_trades_in_period(start: datetime, end: datetime) -> list[dict]:

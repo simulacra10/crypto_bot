@@ -107,6 +107,17 @@ class Postgres(unittest.TestCase):
         self.assertEqual(db._execute("SELECT outcome FROM trades WHERE id = %s", (tid,),
                                      fetch="one")["outcome"], "correct")
 
+    def test_actionable_window_and_hold_count(self):
+        db._execute("DELETE FROM trades")
+        for action, ok in (("buy", True), ("hold", True), ("sell", False), ("hold", True)):
+            db.log_trade({"action": action, "success": ok}, {}, {"symbol": "SOL/USDT",
+                                                                 "price": 1.0})
+        self.assertEqual([r["action"] for r in db.get_recent_trades(10, actionable=True)],
+                         ["buy"])
+        self.assertEqual(len(db.get_recent_trades(10)), 4)
+        self.assertEqual(db.count_holds(), 2)
+        self.assertEqual(db.count_holds(datetime.now() + timedelta(hours=1)), 0)
+
     def test_outcome_window_uses_local_naive_time(self):
         old = datetime.now() - timedelta(hours=config.OUTCOME_HORIZON_HOURS + 1)
         fresh = datetime.now() - timedelta(minutes=5)

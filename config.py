@@ -77,6 +77,8 @@ CYCLE_TOP_N        = 3
 MAX_OPEN_POSITIONS = 4      # coins the bot may hold at once; a buy that would
                             # open a 5th is refused (spec positions don't count)
 POSITION_DUST_USD  = 1.0    # a tracked position worth less is treated as closed
+ALT_REVIEW_TRADES  = 30     # evaluated trades beyond the anchors → one-time
+                            # review reminder before widening the universe
 ASSET_CONFIG = {
     "BTC/USDT": {
         "base": "BTC",

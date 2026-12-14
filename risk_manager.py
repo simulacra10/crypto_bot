@@ -53,7 +53,7 @@ def _get_trade_stats() -> dict:
     Now it uses each trade's NET directional P&L % (trade_pnl), so the
     inputs are genuine percentages and Kelly reflects the actual edge.
     """
-    trades = db.get_recent_trades(50)
+    trades = db.get_recent_trades(50, actionable=True)
     default = {"win_rate": 0.5, "avg_win_pct": 1.5, "avg_loss_pct": 1.5,
                "total_trades": 0, "wins": 0, "losses": 0}
     if not trades:
@@ -124,7 +124,7 @@ def kelly_fraction(win_rate: float, avg_win: float, avg_loss: float,
 
 def _get_consecutive_losses() -> int:
     """Count trailing consecutive 'wrong' outcomes from recent evaluated trades."""
-    trades = db.get_recent_trades(10)
+    trades = db.get_recent_trades(10, actionable=True)
     count = 0
     for t in trades:
         outcome = t.get("outcome")

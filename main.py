@@ -323,7 +323,7 @@ def _count_consecutive_losses() -> int:
     except Exception as exc:
         logger.warning("Could not read loss-streak watermark, counting all: %s", exc)
         cleared_at = 0
-    trades = db.get_recent_trades(10)  # newest first
+    trades = db.get_recent_trades(10, actionable=True)  # newest first; holds would crowd out losses
     count = 0
     for t in trades:
         if cleared_at and t.get("id") is not None and int(t["id"]) <= cleared_at:
@@ -851,10 +851,46 @@ async def run_cycle():
         await _run_asset_cycle(symbol, snap=btc_snap if symbol == config.SYMBOL else None)
     await _manage_unlisted_positions()
     await _manage_spec_positions()
+    await _maybe_alt_review()
     try:   # 7/30-day returns of past suggestions (the forward record)
         await asyncio.to_thread(spec_suggest.update_outcomes, exchange)
     except Exception as exc:
         logger.debug("Suggestion outcome update failed: %s", exc)
+
+
+ALT_REVIEW_KEY = "alt_review_sent"
+
+
+async def _maybe_alt_review() -> None:
+    """
+    Rollout checkpoint: once ALT_REVIEW_TRADES trades in coins beyond the
+    anchors have an evaluated outcome, send their per-coin record (once) —
+    review it before widening the universe. A reminder; nothing is paused.
+    """
+    try:
+        if db.get_state(ALT_REVIEW_KEY):
+            return
+        summary = await asyncio.to_thread(analytics.alt_summary)
+    except Exception as exc:
+        logger.debug("Alt review check failed: %s", exc)
+        return
+    if summary["evaluated"] < config.ALT_REVIEW_TRADES:
+        return
+    db.set_state(ALT_REVIEW_KEY, json.dumps({"at": datetime.datetime.now().isoformat(),
+                                             "evaluated": summary["evaluated"]}))
+    db.log_event("alt_review", f"{summary['evaluated']} evaluated alt trades",
+                 data=summary)
+    lines = analytics.format_per_asset(summary["per_asset"])
+    await notify(
+        f"🧭 *Alt rollout checkpoint*\n"
+        + _esc(f"{summary['evaluated']} alt trades now have an outcome: "
+               f"{summary['win_rate']:.0%} win rate, net ${summary['pnl_usd']:+.2f} "
+               f"(decision P&L after costs; "
+               f"{', '.join(x.split('/')[0] for x in config.SYMBOLS)} not included).") + "\n"
+        + "\n".join(_esc(line) for line in lines) + "\n"
+        + _esc("Review these before adding coins to config.UNIVERSE. "
+               "/performance has the full report.")
+    )
 
 
 async def _manage_unlisted_positions() -> None:
@@ -1614,6 +1650,37 @@ async def cmd_stop(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     db.log_event("bot_stop", "Bot stopped by user")
 
 
+def _holding_lines(full: dict) -> list[str]:
+    """
+    /status, one line per coin held: amount, value, share of the portfolio
+    and — for a position the bot bought — average entry and unrealised P&L.
+    Then open positions against MAX_OPEN_POSITIONS and what was analysed.
+    """
+    total = full["total_usd"] or 0
+    try:
+        tracked = set(db.list_position_symbols())
+    except Exception:
+        tracked = set()
+    lines = []
+    held = sorted(((b, h) for b, h in full["holdings"].items() if h["amount"] > 0),
+                  key=lambda bh: -bh[1].get("usd_value", 0))
+    for base, h in held:
+        line = (f"{base}:  {h['amount']:.6g} (${h['usd_value']:.2f}, "
+                f"{h['usd_value'] / total * 100 if total else 0:.0f}%)")
+        symbol = f"{base}/USDT"
+        if symbol in tracked:
+            pos = db.get_position(symbol)
+            if pos["avg_entry"] > 0 and h.get("price"):
+                line += (f"  avg ${pos['avg_entry']:,.6g} → "
+                         f"{(h['price'] / pos['avg_entry'] - 1) * 100:+.1f}%")
+        lines.append(line)
+    positions = coin_selection.open_positions(full, sorted(tracked))
+    analysed = ", ".join(s.split("/")[0] for s in _cycle_symbols()) or "none"
+    lines.append(f"Positions: {len(positions)}/{config.MAX_OPEN_POSITIONS}  |  "
+                 f"analysing {analysed}")
+    return lines
+
+
 async def cmd_status(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
@@ -1642,10 +1709,7 @@ async def cmd_status(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
             f"📊 *Status: {bot_state} ({mode})*\n"
             f"BTC: ${snap['price']:,}  |  RSI {snap['rsi']}  |  F&G {snap['fear_greed']}\n"
             f"USDT: ${full['usdt_total']:.2f} (${port['usdt']:.2f} spendable)\n"
-            + "".join(
-                f"{b}:  {h['amount']:.6f} (${h['usd_value']:.2f})\n"
-                for b, h in full["holdings"].items() if h["amount"] > 0
-            )
+            + "".join(f"{line}\n" for line in _holding_lines(full))
             + f"Total: ${total:.2f}  |  BTC alloc {alloc:.0f}%  |  "
             f"crypto {full['crypto_alloc_pct']:.0f}%\n"
             + (f"Spec sleeve: ${full['spec']['value']:.2f} in {full['spec']['positions']} "

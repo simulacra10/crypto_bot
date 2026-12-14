@@ -45,7 +45,7 @@ class _BreakerBase(unittest.TestCase):
         # risk_status is per-check telemetry, not a halt — keep it out of halts
         main.db.set_state = lambda k, v: (
             self.halts.append(f"{k}={v}") if k != "risk_status" else None)
-        main.db.get_recent_trades = lambda n=10: []
+        main.db.get_recent_trades = lambda n=10, actionable=False: []
         main.db.get_snapshots = lambda limit=20: []
         main.db.get_state = lambda k: None
 
@@ -118,13 +118,13 @@ class BreakerHarness(_BreakerBase):
     # ── Consecutive-loss gate (5) ────────────────────────────────────────────
 
     def test_consecutive_losses_halt(self):
-        main.db.get_recent_trades = lambda n=10: [{"outcome": "wrong"}] * 5
+        main.db.get_recent_trades = lambda n=10, actionable=False: [{"outcome": "wrong"}] * 5
         proceed = self.check(99_900.0)
         self.assertFalse(proceed)
         self.assertTrue(any("consecutive loss" in h for h in self.halts), self.halts)
 
     def test_win_breaks_the_streak(self):
-        main.db.get_recent_trades = lambda n=10: (
+        main.db.get_recent_trades = lambda n=10, actionable=False: (
             [{"outcome": "wrong"}] * 3 + [{"outcome": "correct"}] + [{"outcome": "wrong"}] * 4
         )
         self.assertTrue(self.check(99_900.0))
@@ -233,7 +233,7 @@ class LossStreakWatermark(_BreakerBase):
         main.db.set_state = set_state
         main.db.get_state = lambda k: self.state.get(k)
         main.db.clear_state = lambda k: self.state.pop(k, None)
-        main.db.get_recent_trades = lambda n=10: self.FROZEN[:n]
+        main.db.get_recent_trades = lambda n=10, actionable=False: self.FROZEN[:n]
         main._auth = lambda update: True
 
     def tearDown(self):
@@ -295,12 +295,12 @@ class LossStreakWatermark(_BreakerBase):
         main.bot_active = False
         self.start()
         fresh = [{"id": 756 + i, "outcome": "wrong"} for i in (5, 4, 3, 2, 1)]
-        main.db.get_recent_trades = lambda n=10: (fresh + self.FROZEN)[:n]
+        main.db.get_recent_trades = lambda n=10, actionable=False: (fresh + self.FROZEN)[:n]
         self.assertFalse(self.check(99_900.0))
         self.assertTrue(any("consecutive loss" in h for h in self.halts), self.halts)
 
     def test_start_with_no_trades_does_not_crash(self):
-        main.db.get_recent_trades = lambda n=10: []
+        main.db.get_recent_trades = lambda n=10, actionable=False: []
         main.bot_active = False
         replies = self.start()
         self.assertEqual(replies, ["started"])
