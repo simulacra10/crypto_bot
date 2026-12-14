@@ -2466,7 +2466,7 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
     await update.message.reply_text(
-        "📈 *BTC + ETH Trading*\n"
+        "📈 *Trading*\n"
         "/start    — start the trading loop\n"
         "/stop     — pause the bot\n"
         "/status   — portfolio & market snapshot\n"

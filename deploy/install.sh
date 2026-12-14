@@ -70,7 +70,7 @@ if [ ! -f "$APP_DIR/.env" ]; then
     echo "  You MUST set these before starting:"
     echo "    ANTHROPIC_API_KEY, BINANCE_API_KEY, BINANCE_SECRET"
     echo "    TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID"
-    echo "    SUPABASE_URL, SUPABASE_KEY"
+    echo "    PG_PASSWORD (or DATABASE_URL), API_SECRET_KEY"
     echo ""
     read -p "  Press Enter after editing .env (or Ctrl+C to abort)..."
 else
@@ -85,7 +85,7 @@ fi
 echo "▸ Installing systemd service..."
 sudo tee /etc/systemd/system/${SERVICE_NAME}.service > /dev/null << UNIT
 [Unit]
-Description=Claude-Powered BTC+ETH Trading Bot
+Description=Claude-Powered Multi-Coin Trading Bot
 After=network-online.target
 Wants=network-online.target
 
