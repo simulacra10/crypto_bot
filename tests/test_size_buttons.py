@@ -163,6 +163,11 @@ class CycleRechecksAfterApproval(CycleHarness):
         self.run_live(answer=2.0)
         self.assertEqual(self.calls, [(BTC, 2.0, 16.0, 100_000.0)])
 
+    def test_a_stop_and_start_while_you_decide_places_nothing(self):
+        with mock.patch.object(main, "_session_id", 1):
+            self.run_live(during=lambda sym: setattr(main, "_session_id", 2))
+        self.assertEqual(self.calls, [])
+
     def test_a_stop_while_you_decide_places_nothing(self):
         self.run_live(during=lambda sym: setattr(main, "bot_active", False))
         self.assertEqual(self.calls, [])

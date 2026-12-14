@@ -16,6 +16,8 @@ Run on the VPS:
 import asyncio
 import math
 import unittest
+
+import ccxt
 from unittest import mock
 
 import config
@@ -70,11 +72,11 @@ class LockingExchange:
     def cancel_order(self, oid, symbol):
         self.open_orders = [o for o in self.open_orders if o["id"] != oid]
 
-    def create_market_sell_order(self, symbol, qty):
+    def create_market_sell_order(self, symbol, qty, params=None):
         if self.fail_sell:
-            raise Exception("binance -1013 something went wrong")
+            raise ccxt.InvalidOrder("binance -1013 something went wrong")
         if qty > self.btc - self.locked() + 1e-12:
-            raise Exception("binance -2010 Account has insufficient balance")
+            raise ccxt.InsufficientFunds("binance -2010 Account has insufficient balance")
         self.btc -= qty
         self.sold.append(qty)
         return {"filled": qty, "cost": qty * 100_000.0}
@@ -190,11 +192,14 @@ class TakeProfitWithRestingStop(unittest.TestCase):
         self.patch.start()
         self.patch_n = mock.patch.object(main, "notify", fake_notify)
         self.patch_n.start()
+        self.patch_a = mock.patch.object(main, "bot_active", True)   # a running cycle
+        self.patch_a.start()
         main._exec_window, main._exec_alerted = [], False
 
     def tearDown(self):
         self.patch.stop()
         self.patch_n.stop()
+        self.patch_a.stop()
         main._exec_window, main._exec_alerted = [], False
 
     def test_protected_position_is_sold_not_reset_to_flat(self):

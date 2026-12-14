@@ -166,6 +166,17 @@ def clear_state(key: str):
     _execute("DELETE FROM bot_state WHERE k = %s", (key,))
 
 
+def has_trading_history() -> bool:
+    """Any trade, tracked position, spec sleeve or paper account recorded —
+    i.e. this database already belongs to some trading account."""
+    row = _execute(
+        "SELECT EXISTS (SELECT 1 FROM trades) "
+        "    OR EXISTS (SELECT 1 FROM bot_state WHERE k LIKE 'position\\_%%' "
+        "               OR k IN ('spec_sleeve', 'paper_account')) AS used",
+        fetch="one")
+    return bool(row and row["used"])
+
+
 # ── Position cost-basis (durable) — feeds the bot-managed take-profit ─────────
 
 def get_position(symbol: str) -> dict:

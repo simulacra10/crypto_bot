@@ -69,7 +69,7 @@ class FakeExchange:
     def cancel_order(self, order_id, symbol):
         self.cancelled.append(order_id)
 
-    def create_market_sell_order(self, symbol, qty):
+    def create_market_sell_order(self, symbol, qty, params=None):
         return {"filled": qty, "cost": qty * 100_000.0}
 
     def create_order(self, **kw):
@@ -180,17 +180,27 @@ class TakeProfitNeedsApprovalInLive(unittest.TestCase):
         main._exec_window = []
         main._exec_alerted = False
 
-    def _run(self, approve: bool, stop_meanwhile: bool = False) -> bool:
+    def _run(self, approve: bool, stop_meanwhile: bool = False, price_then=2600.0,
+             held=0.5, position_then=None) -> bool:
         async def fake_confirm(decision, snap, port, timeout=300, preview=None):
             self.asked.append({"decision": decision, "preview": preview})
             if stop_meanwhile:
                 main.bot_active = False
+            Ex.price = price_then                  # what the market does while you decide
+            Ex.held = held
+            if position_then:
+                main.db.get_position = lambda s: position_then
             return approve
         main.request_confirmation = fake_confirm
 
         class Ex:
+            price, held = 2600.0, 0.5
+
             def fetch_balance(self):
-                return {"ETH": {"free": 0.5}, "USDT": {"free": 10.0}}
+                return {"ETH": {"free": self.held, "total": self.held}, "USDT": {"free": 10.0}}
+
+            def fetch_ticker(self, symbol):
+                return {"last": self.price}
 
         return asyncio.run(main._check_take_profit(Ex(), {"symbol": ETH, "price": 2600.0}))
 
@@ -204,6 +214,33 @@ class TakeProfitNeedsApprovalInLive(unittest.TestCase):
         config.TESTNET = False
         self.assertFalse(self._run(approve=True, stop_meanwhile=True))
         self.assertEqual(self.sells, [])
+
+    # ── re-audit (2026-12-14): the approval can be 5 minutes old ──
+
+    def test_a_price_drop_while_you_decide_cancels_it(self):
+        config.TESTNET = False
+        self.assertFalse(self._run(approve=True, price_then=2520.0))      # −3.1%
+        self.assertEqual(self.sells, [])
+
+    def test_a_changed_position_cancels_it(self):
+        config.TESTNET = False
+        self.assertFalse(self._run(approve=True, position_then={
+            "qty": 0.8, "cost": 1700.0, "avg_entry": 2125.0}))
+        self.assertEqual(self.sells, [])
+
+    def test_never_sells_more_than_is_held_now(self):
+        config.TESTNET = False
+        self.assertTrue(self._run(approve=True, held=0.3))
+        self.assertEqual(self.sells, [(ETH, 0.3)])
+
+    def test_it_sells_at_the_fresh_price(self):
+        config.TESTNET = False
+        captured = []
+        main.executor.take_profit_sell = lambda ex, sym, qty, avg, px: (
+            captured.append(px) or {"action": "sell", "success": True, "submitted": True,
+                                    "amount_usd": qty * px, "btc_amount": qty})
+        self.assertTrue(self._run(approve=True, price_then=2610.0))
+        self.assertEqual(captured, [2610.0])
 
     def test_live_approval_sells_the_previewed_qty(self):
         config.TESTNET = False

@@ -17,6 +17,8 @@ import asyncio
 import math
 import unittest
 
+import ccxt
+
 import executor
 import main
 
@@ -46,9 +48,9 @@ class FakeExchange:
     def fetch_balance(self):
         return self.balance
 
-    def create_market_sell_order(self, symbol, qty):
+    def create_market_sell_order(self, symbol, qty, params=None):
         if self.reject:
-            raise Exception(self.reject)
+            raise ccxt.InvalidOrder(self.reject)
         self.orders.append((symbol, qty))
         return {"filled": qty, "cost": qty * 2500.0}
 
@@ -101,8 +103,10 @@ class TakeProfitExecutionHealth(unittest.TestCase):
         main.notify = fake_notify
         main._exec_window = []
         main._exec_alerted = False
+        self._bot_active, main.bot_active = main.bot_active, True   # a running cycle
 
     def tearDown(self):
+        main.bot_active = self._bot_active
         main.db.get_position = self._orig["get_position"]
         main.db.update_position = self._orig["update_position"]
         main.db.log_trade = self._orig["log_trade"]

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -806,4 +807,6 @@ def startup():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8100)
+    # plain HTTP: this machine only unless API_HOST says otherwise (put
+    # nginx with HTTPS in front, as install.sh's service does)
+    uvicorn.run(app, host=os.getenv("API_HOST", "127.0.0.1"), port=8100)

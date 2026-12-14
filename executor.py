@@ -12,6 +12,7 @@ Code is the last line of defence — never blindly trust Claude's output.
 """
 import logging
 import math
+import time
 import uuid
 
 import ccxt
@@ -22,14 +23,12 @@ import risk_settings
 
 logger = logging.getLogger(__name__)
 
-# Every resting order the bot places carries a client order id starting with
-# this tag, so it only ever cancels ITS OWN orders — never one you placed by
-# hand on Binance. Orders from before tagging existed are untagged: they
-# count as the bot's if they're older than ORDER_TAGGING_SINCE_MS, which main
-# sets at startup from bot_state (None = unknown → untagged orders are left
-# alone).
+# Every order the bot places carries a client order id starting with this
+# tag, and only a tagged order counts as the bot's: it never cancels one you
+# placed by hand. An untagged order — yours, another tool's, or a stop the bot
+# placed before tagging existed — is always left alone (an audit showed the
+# old "untagged and older than tagging" rule also caught manual orders).
 ORDER_TAG = "cbot"
-ORDER_TAGGING_SINCE_MS: int | None = None
 
 
 def _client_id(kind: str) -> str:
@@ -37,22 +36,129 @@ def _client_id(kind: str) -> str:
     return f"{ORDER_TAG}-{kind}-{uuid.uuid4().hex[:20]}"
 
 
+# ── Order outcomes ───────────────────────────────────────────────────────────
+# A market order's outcome must be KNOWN before any ledger, budget or stop is
+# changed. An error is not proof the order failed: a timeout or server error
+# can come back after the exchange executed it, and a response without
+# `filled` says nothing about the fill. So every market order gets its own
+# tagged client id, recorded as pending BEFORE it is sent (PENDING_HOOK
+# persists it; if that fails the order isn't sent), and anything short of a
+# definite rejection is settled by looking the order up by that id. If it
+# still can't be settled the caller gets OrderOutcomeUnknown — main halts and
+# reports it, and the pending record lets the next start check it again.
+
+class OrderOutcomeUnknown(Exception):
+    """The exchange may or may not have executed this order."""
+
+    def __init__(self, cid: str, symbol: str, side: str, cause):
+        self.cid, self.symbol, self.side = cid, symbol, side
+        super().__init__(f"{side} {symbol} order {cid}: outcome unknown ({cause})")
+
+
+# Definite rejections: the exchange refused the order, nothing was placed.
+_REJECTED = (ccxt.InsufficientFunds, ccxt.InvalidOrder, ccxt.BadSymbol, ccxt.BadRequest,
+             ccxt.AuthenticationError, ccxt.PermissionDenied, ccxt.NotSupported,
+             ccxt.ArgumentsRequired, ccxt.AccountSuspended)
+
+PENDING: dict[str, dict] = {}       # client id → intent, until its outcome is known
+PENDING_HOOK = None                 # main: persists PENDING (raises if it can't)
+LOOKUP_TRIES = 3
+_sleep = time.sleep
+
+
+def _pending_changed():
+    if PENDING_HOOK is not None:
+        PENDING_HOOK(dict(PENDING))
+
+
+def _pending_add(cid: str, intent: dict):
+    PENDING[cid] = intent
+    try:
+        _pending_changed()
+    except Exception:
+        PENDING.pop(cid, None)
+        raise
+
+
+def _pending_done(cid: str):
+    if PENDING.pop(cid, None) is not None:
+        try:
+            _pending_changed()
+        except Exception as exc:     # the order is settled; a stale record is re-checked later
+            logger.warning("Couldn't clear pending order %s: %s", cid, exc)
+
+
+def lookup_order(exchange, symbol: str, cid: str) -> dict | None:
+    """The order with client id `cid`; None only if EVERY try says there's
+    no such order (it may take a moment to show). Raises if it can't tell."""
+    error = None
+    for attempt in range(LOOKUP_TRIES):
+        if attempt:
+            _sleep(1.5 * attempt)
+        try:
+            return exchange.fetch_order(None, symbol, {"origClientOrderId": cid})
+        except ccxt.OrderNotFound:
+            continue
+        except Exception as exc:
+            error = exc
+    if error is not None:
+        raise error
+    return None
+
+
+def _submit(exchange, symbol: str, side: str, place) -> dict:
+    """Send a market order through `place(params)` with a tagged client id,
+    and return it with a known `filled`. Raises the exchange's error if it
+    definitely wasn't placed, OrderOutcomeUnknown if that can't be told."""
+    cid = _client_id(side)
+    _pending_add(cid, {"symbol": symbol, "side": side, "ts": int(time.time())})
+    try:
+        order = place({"newClientOrderId": cid})
+    except _REJECTED:
+        _pending_done(cid)
+        raise
+    except Exception as exc:
+        logger.warning("%s %s order %s: %s — looking it up", side, symbol, cid, exc)
+        try:
+            order = lookup_order(exchange, symbol, cid)
+        except Exception as look_exc:
+            raise OrderOutcomeUnknown(cid, symbol, side, exc) from look_exc
+        if order is None:               # never reached the book
+            _pending_done(cid)
+            raise
+    if not isinstance(order, dict) or order.get("filled") is None:
+        try:
+            order = lookup_order(exchange, symbol, cid) or order
+        except Exception as exc:
+            logger.warning("Order %s lookup failed: %s", cid, exc)
+        if not isinstance(order, dict) or order.get("filled") is None:
+            raise OrderOutcomeUnknown(cid, symbol, side, "no fill amount reported")
+    _pending_done(cid)
+    return order
+
+
+def _held_total(exchange, base: str) -> float | None:
+    try:
+        return float((exchange.fetch_balance().get(base) or {}).get("total") or 0)
+    except Exception:
+        return None
+
+
 def is_bot_order(order: dict) -> bool:
+    """Positive evidence only: the bot's client-id tag."""
     cid = str(order.get("clientOrderId")
               or (order.get("info") or {}).get("clientOrderId") or "")
-    if cid.startswith(ORDER_TAG + "-"):
-        return True
-    ts = order.get("timestamp")
-    return (ORDER_TAGGING_SINCE_MS is not None and ts is not None
-            and int(ts) < ORDER_TAGGING_SINCE_MS)
+    return cid.startswith(ORDER_TAG + "-")
 
 
-def _filled_qty(order: dict, requested: float) -> float:
-    """What an order actually filled. ccxt reports `filled` for Binance market
-    orders; only when it's missing is the requested qty assumed. A reported
-    0 stays 0 (the old `filled or qty` turned an unfilled order into a full one)."""
+def _filled_qty(order: dict) -> float:
+    """What an order actually filled. _submit guarantees `filled` is known —
+    a missing one is never taken as a full fill (re-audit 2026-12-14), and a
+    reported 0 stays 0 (the old `filled or qty` made it a full one)."""
     filled = order.get("filled") if isinstance(order, dict) else None
-    return float(requested if filled is None else filled)
+    if filled is None:
+        raise RuntimeError("order reported no fill amount")
+    return float(filled)
 
 
 def _market_buy(exchange: ccxt.binance, symbol: str, usd: float, price: float) -> tuple:
@@ -63,8 +169,9 @@ def _market_buy(exchange: ccxt.binance, symbol: str, usd: float, price: float) -
     Returns (filled_qty, spent_usd, order). Raises if nothing filled.
     """
     cost = math.floor(usd * 100) / 100
-    order = exchange.create_market_buy_order_with_cost(symbol, cost)
-    filled = _filled_qty(order, cost / price if price > 0 else 0.0)
+    order = _submit(exchange, symbol, "buy",
+                    lambda p: exchange.create_market_buy_order_with_cost(symbol, cost, p))
+    filled = _filled_qty(order)
     if filled <= 0:
         raise RuntimeError(f"buy of ${cost:.2f} {symbol} did not fill "
                            f"(status {order.get('status')})")
@@ -305,6 +412,8 @@ def spec_buy(exchange: ccxt.binance, symbol: str, usd: float, price: float,
         logger.info("SPEC BUY %.8g %s for $%.2f @ $%.8g", filled, base, cost, fill_price)
     except Exception as e:
         result["error"] = str(e)
+        if isinstance(e, OrderOutcomeUnknown):
+            result["outcome_unknown"] = e.cid
         logger.error("Spec buy %s failed: %s", symbol, e)
         return result
 
@@ -365,16 +474,21 @@ def take_profit_sell(exchange: ccxt.binance, symbol: str, qty: float,
 
     try:
         result["submitted"] = True
-        order = exchange.create_market_sell_order(symbol, qty)
+        order = _submit(exchange, symbol, "sell",
+                        lambda p: exchange.create_market_sell_order(symbol, qty, p))
     except Exception as e:
         result["error"] = str(e)
         logger.error("Take-profit sell failed: %s", e)
-        # Still holding the coins — put the stop back
-        if cancelled and not _restore_orders(exchange, symbol, cancelled):
+        # put the stop back — on an unknown outcome, only over what's still held
+        held = None
+        if isinstance(e, OrderOutcomeUnknown):
+            result["outcome_unknown"] = e.cid
+            held = _held_total(exchange, base)
+        if cancelled and not _restore_orders(exchange, symbol, cancelled, max_amount=held):
             result["stop_lost"] = True
         return result
 
-    filled_qty = _filled_qty(order, qty)
+    filled_qty = _filled_qty(order)
     if filled_qty <= 0:
         result["error"] = f"sell of {qty:.8g} {base} did not fill (status {order.get('status')})"
         logger.error("Take-profit: %s", result["error"])
@@ -591,6 +705,8 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
 
         except Exception as e:
             result["error"] = str(e)
+            if isinstance(e, OrderOutcomeUnknown):
+                result["outcome_unknown"] = e.cid
             logger.error("BUY failed: %s", e)
 
     elif action == "sell":
@@ -646,12 +762,17 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
         try:
             result["submitted"] = True
             try:
-                order = exchange.create_market_sell_order(symbol, btc_qty)
-            except Exception:
-                if cancelled and not _restore_orders(exchange, symbol, cancelled):
+                order = _submit(exchange, symbol, "sell",
+                                lambda p: exchange.create_market_sell_order(symbol, btc_qty, p))
+            except Exception as e:
+                held = None
+                if isinstance(e, OrderOutcomeUnknown):
+                    held = _held_total(exchange, base)   # stop only over what's held
+                if cancelled and not _restore_orders(exchange, symbol, cancelled,
+                                                     max_amount=held):
                     result["stop_lost"] = True
                 raise
-            filled_qty = _filled_qty(order, btc_qty)
+            filled_qty = _filled_qty(order)
             if filled_qty <= 0:
                 if cancelled and not _restore_orders(exchange, symbol, cancelled):
                     result["stop_lost"] = True
@@ -686,6 +807,8 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
 
         except Exception as e:
             result["error"] = str(e)
+            if isinstance(e, OrderOutcomeUnknown):
+                result["outcome_unknown"] = e.cid
             logger.error("SELL failed: %s", e)
 
     else:  # hold

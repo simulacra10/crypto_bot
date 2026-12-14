@@ -62,7 +62,7 @@ class Ex:
         self.cancelled.append(oid)
         self.open_orders = [o for o in self.open_orders if o["id"] != oid]
 
-    def create_market_sell_order(self, symbol, qty):
+    def create_market_sell_order(self, symbol, qty, params=None):
         filled = qty * self.fill_ratio
         self.sells.append(qty)
         return {"filled": filled, "cost": filled * self.price,
@@ -79,40 +79,25 @@ class Ex:
 
 class OnlyOwnOrdersAreCancelled(unittest.TestCase):
     def setUp(self):
-        p = mock.patch.object(executor, "ORDER_TAGGING_SINCE_MS", CUTOFF)
-        p.start()
-        self.addCleanup(p.stop)
         self.ex = Ex([stop("tagged", 1, cid="cbot-sl-abc", ts=CUTOFF + 5),
-                      stop("legacy", 1, cid="x-R4BD3S82abc", ts=CUTOFF - 5),
+                      stop("old-manual", 1, cid="web_1a2b", ts=CUTOFF - 5),
+                      stop("untagged", 1, cid=None, ts=CUTOFF - 9),
                       stop("yours", 1, cid="web_7f3a", ts=CUTOFF + 9)])
 
-    def test_your_order_is_left_alone(self):
+    def test_only_tagged_orders_are_the_bots(self):
+        """Re-audit (2026-12-14): untagged orders older than tagging used to
+        count as the bot's — which included orders you placed by hand."""
         cancelled = executor._cancel_open_orders(self.ex, SOL)
-        self.assertEqual([o["id"] for o in cancelled], ["tagged", "legacy"])
-        self.assertEqual([o["id"] for o in self.ex.open_orders], ["yours"])
-
-    def test_with_no_known_cutoff_only_tagged_orders_count(self):
-        with mock.patch.object(executor, "ORDER_TAGGING_SINCE_MS", None):
-            cancelled = executor._cancel_open_orders(self.ex, SOL)
         self.assertEqual([o["id"] for o in cancelled], ["tagged"])
+        self.assertEqual([o["id"] for o in self.ex.open_orders],
+                         ["old-manual", "untagged", "yours"])
 
     def test_placing_a_stop_keeps_your_order_and_tags_the_new_one(self):
         executor._place_exit_orders(self.ex, SOL, 2.0, 90.0)
-        self.assertEqual([o["id"] for o in self.ex.open_orders], ["yours"])
+        self.assertEqual([o["id"] for o in self.ex.open_orders],
+                         ["old-manual", "untagged", "yours"])
         self.assertTrue(self.ex.created[-1]["params"]["newClientOrderId"].startswith("cbot-sl-"))
         self.assertLessEqual(len(self.ex.created[-1]["params"]["newClientOrderId"]), 36)
-
-    def test_cutoff_is_recorded_once_at_startup(self):
-        store = {}
-        with mock.patch.object(main.db, "get_state", side_effect=store.get), \
-             mock.patch.object(main.db, "set_state", side_effect=store.__setitem__), \
-             mock.patch.object(executor, "ORDER_TAGGING_SINCE_MS", None):
-            main._init_order_tagging()
-            first = executor.ORDER_TAGGING_SINCE_MS
-            store[main.ORDER_TAGGING_KEY] = "123"
-            main._init_order_tagging()
-            self.assertEqual(executor.ORDER_TAGGING_SINCE_MS, 123)
-        self.assertIsNotNone(first)
 
 
 class PartialSells(unittest.TestCase):

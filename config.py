@@ -70,9 +70,20 @@ TESTNET_AVAILABLE = EXCHANGE == "binance"
 #   testnet  PAPER=false, TESTNET=true: binance.com's sandbox (EXCHANGE=binance)
 #   live     PAPER=false, TESTNET=false: real money, every trade asks for your
 #            Telegram approval
-# Only PAPER=false turns paper off: unset, empty or anything else is paper.
-_TESTNET_ASKED = os.getenv("TESTNET", "true").lower() == "true"
-PAPER = os.getenv("PAPER", "").strip().lower() != "false"
+# PAPER and TESTNET accept only true / false (unset: PAPER=true,
+# TESTNET=true). Anything else refuses to start — a typo must never pick
+# live trading.
+def _flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if raw == "":
+        return default
+    if raw not in ("true", "false"):
+        raise ValueError(f"{name}={os.getenv(name)!r} — use true or false")
+    return raw == "true"
+
+
+_TESTNET_ASKED = _flag("TESTNET", True)
+PAPER = _flag("PAPER", True)
 # TESTNET = "no real money" (paper or the sandbox): no approval prompts, etc.
 TESTNET = PAPER or _TESTNET_ASKED
 LIVE = not TESTNET

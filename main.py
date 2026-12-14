@@ -56,6 +56,7 @@ import spec_suggest
 import universe
 import market_data as md
 import claude_analyzer
+import account
 import executor
 import database as db
 import attribution
@@ -86,6 +87,15 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # ── Global state ───────────────────────────────────────────────────────────
 bot_active    = False
+# Trading session: +1 on every start. An order flow records it when it
+# begins and is refused at the order if the bot stopped since — even if it
+# was started again: an approval given before a /stop is void after /start.
+_session_id   = 0
+
+
+def _trading_in(session: int) -> bool:
+    """Still trading, in the same session the order flow began in."""
+    return bot_active and _session_id == session
 analysis_loop = None
 exchange      = None
 tg_app        = None
@@ -134,6 +144,61 @@ def _persist_halt(reason: str) -> bool:
         return False
 
 
+PENDING_KEY = "pending_orders"
+
+
+def _persist_pending(pending: dict) -> None:
+    """executor.PENDING_HOOK: an order's intent is saved before it's sent
+    (raises if it can't be — then the order isn't sent)."""
+    db.set_state(PENDING_KEY, json.dumps(pending))
+
+
+async def _halt_for_unknown_order(result: dict, symbol: str) -> None:
+    """The exchange may or may not have executed an order: stop trading and
+    say which order to check. No ledger, budget or position was changed."""
+    global bot_active
+    cid = result["outcome_unknown"]
+    reason = f"order outcome unknown: {symbol} {cid}"
+    bot_active = False
+    saved = _persist_halt(reason)
+    db.log_event("order_unknown", reason, "error", {"symbol": symbol, "client_order_id": cid,
+                                                    "error": result.get("error")})
+    await notify(
+        "⛔ *Halted — order outcome unknown*\n" + _esc(
+            f"{symbol} order {cid}: {config.EXCHANGE_NAME} may or may not have executed "
+            f"it, and looking it up failed. The bot's records weren't changed.\n"
+            f"Check your open orders and trade history for that order id, then /start."
+            + ("" if saved else "\n⚠️ The halt couldn't be saved: set BOT_AUTO_START=false "
+                                "before any restart.")))
+
+
+def _reconcile_pending() -> None:
+    """At startup: orders saved as pending whose outcome was never settled
+    (a crash, or a halt). Not on the exchange → forgotten. Executed, or
+    still unknown → durable halt naming them, so nothing trades on records
+    that may be missing a fill."""
+    raw = db.get_state(PENDING_KEY)
+    pending = json.loads(raw) if raw else {}
+    if not pending:
+        return
+    unresolved = []
+    for cid, it in pending.items():
+        try:
+            order = executor.lookup_order(exchange, it["symbol"], cid)
+        except Exception as exc:
+            unresolved.append(f"{it['side']} {it['symbol']} {cid} (couldn't check: {exc})")
+            continue
+        if order is not None:
+            unresolved.append(f"{it['side']} {it['symbol']} {cid} "
+                              f"({order.get('status')}, filled {order.get('filled')})")
+    db.set_state(PENDING_KEY, "{}")
+    if unresolved:
+        reason = "orders with unsettled outcomes: " + "; ".join(unresolved)
+        logger.error("%s — halted; check them on %s, then /start", reason, config.EXCHANGE_NAME)
+        db.log_event("order_unknown", reason[:200], "error", {"orders": unresolved})
+        _persist_halt(reason[:500])
+
+
 async def _check_execution_health(result: dict, symbol: str):
     """
     Track whether SUBMITTED orders are actually filling, and alert on a run
@@ -144,6 +209,9 @@ async def _check_execution_health(result: dict, symbol: str):
     portfolio, so no value-based circuit breaker ever fires on them.
     """
     global _exec_window, _exec_alerted
+
+    if result.get("outcome_unknown"):
+        await _halt_for_unknown_order(result, symbol)
 
     if not result.get("submitted"):
         return  # order never reached the exchange — not an execution outcome
@@ -232,6 +300,7 @@ async def _check_take_profit(exchange, snap: dict) -> bool:
     Every submitted order, filled or rejected, feeds the execution-health
     monitor (take-profit rejections were invisible to it before 2026-09-26).
     """
+    session = _session_id
     symbol = snap.get("symbol", config.SYMBOL)
     base = symbol.split("/")[0]
     pos = db.get_position(symbol)
@@ -280,13 +349,17 @@ async def _check_take_profit(exchange, snap: dict) -> bool:
         if not confirmed:
             logger.info("Take-profit rejected/expired by user — %s position kept.", base)
             return False
-        if not bot_active:
-            logger.info("Take-profit for %s not placed — the bot was stopped meanwhile", base)
-            await notify(f"⛔ {_esc(base)} take\\-profit *not placed*: the bot was stopped "
-                         f"while waiting for your approval")
+        # The approval can take minutes: re-check what it relied on
+        fresh = await _recheck_take_profit(exchange, symbol, base, pos, price, sell_qty, session)
+        if fresh is None:
             return False
+        price, sell_qty = fresh
 
-    result = executor.take_profit_sell(exchange, symbol, sell_qty, pos["avg_entry"], price)
+    if not _trading_in(session):
+        logger.info("Take-profit for %s not placed — the bot was stopped", base)
+        return False
+    result = await asyncio.to_thread(executor.take_profit_sell, exchange, symbol, sell_qty,
+                                     pos["avg_entry"], price)
     await _check_execution_health(result, symbol)
     await _warn_if_unprotected(result, symbol)   # a failed sell may have lost the stop
     if not result["success"]:
@@ -315,6 +388,44 @@ async def _check_take_profit(exchange, snap: dict) -> bool:
         f"\\(avg entry ${pos['avg_entry']:,.0f} → ${price:,.0f}\\)"
     )
     return True
+
+
+async def _recheck_take_profit(ex, symbol: str, base: str, pos: dict, price: float,
+                               qty: float, session: int) -> tuple | None:
+    """After you approve a take-profit: refuse it if the bot stopped, the
+    position changed, the price moved more than APPROVAL_MAX_DRIFT_PCT or the
+    gain fell under TAKE_PROFIT_PCT. Returns (fresh price, qty to sell — never
+    more than approved or held), or None (reported)."""
+    async def refuse(why: str):
+        logger.info("Take-profit for %s not placed after approval — %s", base, why)
+        await notify(f"⛔ {_esc(base)} take\\-profit *not placed*: {_esc(why)}")
+
+    if not _trading_in(session):
+        await refuse("the bot was stopped or halted while waiting for your approval")
+        return None
+    now = db.get_position(symbol)
+    if (now["qty"], now["avg_entry"]) != (pos["qty"], pos["avg_entry"]):
+        await refuse("the position changed while waiting for your approval")
+        return None
+    try:
+        fresh = float((await asyncio.to_thread(ex.fetch_ticker, symbol))["last"])
+        held, _ = md.held(await asyncio.to_thread(ex.fetch_balance), base)
+    except Exception as exc:
+        await refuse(f"couldn't re-check price and balance ({exc})")
+        return None
+    drift = fresh / price - 1
+    if abs(drift) > config.APPROVAL_MAX_DRIFT_PCT:
+        await refuse(f"price moved {drift:+.1%} since the prompt "
+                     f"(limit ±{config.APPROVAL_MAX_DRIFT_PCT:.0%})")
+        return None
+    if (fresh / pos["avg_entry"] - 1) * 100 < config.TAKE_PROFIT_PCT:
+        await refuse(f"no longer +{config.TAKE_PROFIT_PCT}% above the average entry")
+        return None
+    qty = min(qty, held)
+    if qty <= 0:
+        await refuse(f"no {base} left to sell")
+        return None
+    return fresh, qty
 
 
 # ── Circuit-breaker helpers ────────────────────────────────────────────────
@@ -1094,7 +1205,7 @@ def _apply_allocation_caps(decision: dict, base: str, cfg: dict, full_port: dict
 
 
 async def _recheck_after_approval(symbol: str, base: str, cfg: dict, decision: dict,
-                                  snap: dict) -> tuple | None:
+                                  snap: dict, session: int | None = None) -> tuple | None:
     """
     After you approve a live trade (up to 5 minutes later): refuse it if the
     bot was stopped or halted meanwhile, or the price moved more than
@@ -1108,7 +1219,7 @@ async def _recheck_after_approval(symbol: str, base: str, cfg: dict, decision: d
                       "success": False, "error": f"after approval: {why}"}, decision, snap)
         return notify(f"⛔ {_esc(base)} trade *not placed*: {_esc(why)}")
 
-    if not bot_active:
+    if not (bot_active if session is None else _trading_in(session)):
         await refuse("the bot was stopped or halted while waiting for your approval")
         return None
     try:
@@ -1141,6 +1252,7 @@ async def _run_asset_cycle(symbol: str, snap: dict | None = None) -> None:
 
     base = symbol.split("/")[0]
     cfg = config.asset_limits(symbol)
+    session = _session_id
 
     # A circuit breaker, stop-loss or /stop may have halted the bot during an
     # earlier asset — never trade after a halt.
@@ -1242,13 +1354,17 @@ async def _run_asset_cycle(symbol: str, snap: dict | None = None) -> None:
             approved = preview if float(user_scale) == 1.0 else size_options[float(user_scale)]
             max_usd = float(approved["planned_usd"])
             # The approval can take minutes: re-check everything it relied on
-            fresh = await _recheck_after_approval(symbol, base, cfg, decision, snap)
+            fresh = await _recheck_after_approval(symbol, base, cfg, decision, snap, session)
             if fresh is None:
                 return
             snap, full_port, port = fresh
         else:
             user_scale = 1.0
             max_usd = None
+
+        if decision["action"] in ("buy", "sell") and not _trading_in(session):
+            logger.info("%s %s not placed — the bot was stopped", base, decision["action"])
+            return
 
         # Execute (executor has its own code-level safety checks; the
         # circuit-breaker sizing scale — and the size you chose — must reach
@@ -1588,8 +1704,10 @@ async def _start_trading() -> str:
     Caller must ensure the loop is not already active.
     Returns the human-readable status message.
     """
-    global bot_active, analysis_loop, baseline_usd, _ws_tasks
+    global bot_active, analysis_loop, baseline_usd, _ws_tasks, _session_id
     global _session_peak_usd, _daily_start_usd, _daily_date, _sizing_scale
+
+    _session_id += 1      # approvals from an earlier session are void
 
     # Same valuation as the cycle's circuit-breaker total (core portfolio)
     baseline_usd = _core_portfolio()["total_usd"]
@@ -2182,6 +2300,7 @@ def _spec_existing_qty(symbol: str) -> float:
 
 
 async def _spec_open_flow(base: str, usd: float, stop_pct, tp_pct) -> None:
+    session = _session_id
     if not bot_active:
         await _say(f"⚠️ Not opened — {STOPPED_REASON}.")
         return
@@ -2210,6 +2329,9 @@ async def _spec_open_flow(base: str, usd: float, stop_pct, tp_pct) -> None:
             plan = await asyncio.to_thread(check)
         except ValueError as exc:
             await _say(f"⚠️ Not bought — {exc}")
+            return
+        if not _trading_in(session):       # checked at the order, after every await
+            await _say(f"⚠️ {base} not bought — {STOPPED_REASON}.")
             return
 
         result = await asyncio.to_thread(executor.spec_buy, exchange, plan.symbol, plan.usd,
@@ -2257,14 +2379,36 @@ async def _spec_close_flow(coin: str) -> None:
             f"${abs(pnl):.2f}\n\n⏰ Expires in 5 minutes")
     if not await _ask_approval(text, value):
         return
-    await _spec_sell(symbol, pos, qty, price, reason="closed by you")
+    await _spec_sell(symbol, pos, qty, price, reason="closed by you", approved=True)
 
 
-async def _spec_sell(symbol: str, pos: dict, qty: float, price: float, reason: str) -> bool:
+async def _spec_sell(symbol: str, pos: dict, qty: float, price: float, reason: str,
+                     approved: bool = False) -> bool:
+    """Sell `qty` of a spec position. approved=True: after your approval,
+    which can be minutes old — the position must be unchanged, the price
+    within APPROVAL_MAX_DRIFT_PCT, and no more than is held is sold."""
     async with _spec_order_lock:
+        asked = pos
         pos = _spec_state()["positions"].get(symbol)   # may have closed meanwhile
         if not pos:
             return False
+        if approved:
+            base = symbol.split("/")[0]
+            if (pos["qty"], pos["cost"]) != (asked["qty"], asked["cost"]):
+                await _say(f"⚠️ {base} not sold — the position changed while you decided.")
+                return False
+            try:
+                fresh = float((await asyncio.to_thread(exchange.fetch_ticker, symbol))["last"])
+                held, _ = md.held(await asyncio.to_thread(exchange.fetch_balance), base)
+            except Exception as exc:
+                await _say(f"⚠️ {base} not sold — couldn't re-check price and balance: {exc}")
+                return False
+            drift = fresh / price - 1
+            if abs(drift) > config.APPROVAL_MAX_DRIFT_PCT:
+                await _say(f"⚠️ {base} not sold — price moved {drift:+.1%} since the prompt "
+                           f"(limit ±{config.APPROVAL_MAX_DRIFT_PCT:.0%}). Send /spec close again.")
+                return False
+            price, qty = fresh, min(qty, held)
         qty = min(qty, pos["qty"])
         avg = pos["cost"] / pos["qty"] if pos["qty"] else price
         result = await asyncio.to_thread(executor.take_profit_sell, exchange, symbol, qty,
@@ -2385,6 +2529,7 @@ async def _offer_suggestion(report: dict) -> None:
         return
 
     plan = sugg.plan
+    session = _session_id       # a press after a stop (and a new /start) is void
     db.log_event("spec_suggestion", f"{plan.symbol} suggested (score {report.get('investment_score')})",
                  data={"id": sugg.id, "symbol": plan.symbol, "usd": plan.usd, "price": plan.price,
                        "score": report.get("investment_score")})
@@ -2400,12 +2545,14 @@ async def _offer_suggestion(report: dict) -> None:
     usd = plan.usd if scale == 1.0 else sugg.size_options[scale]
     base = plan.symbol.split("/")[0]
     async with _spec_order_lock:
-        await _take_suggestion(sugg, plan, base, usd, scale)
+        await _take_suggestion(sugg, plan, base, usd, scale, session)
 
 
-async def _take_suggestion(sugg, plan, base: str, usd: float, scale: float) -> None:
+async def _take_suggestion(sugg, plan, base: str, usd: float, scale: float,
+                           session: int | None = None) -> None:
     """Re-check and buy a suggestion you took (called under _spec_order_lock)."""
-    if not bot_active:   # a suggestion stays open for hours; a halt since then wins
+    session = _session_id if session is None else session
+    if not _trading_in(session):   # a suggestion stays open for hours; a halt since then wins
         spec_suggest.mark(sugg.id, "refused", decided_at=int(time.time()), reason="bot stopped")
         await _say(f"⚠️ {plan.symbol} not bought — {STOPPED_REASON}.")
         return
@@ -2423,6 +2570,10 @@ async def _take_suggestion(sugg, plan, base: str, usd: float, scale: float) -> N
     except ValueError as exc:
         spec_suggest.mark(sugg.id, "refused", decided_at=int(time.time()), reason=str(exc))
         await _say(f"⚠️ {plan.symbol} not bought — {exc}")
+        return
+    if not _trading_in(session):           # at the order, after every await
+        spec_suggest.mark(sugg.id, "refused", decided_at=int(time.time()), reason="bot stopped")
+        await _say(f"⚠️ {plan.symbol} not bought — {STOPPED_REASON}.")
         return
 
     result = await asyncio.to_thread(executor.spec_buy, exchange, fresh.symbol, fresh.usd,
@@ -2625,26 +2776,6 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
 
 # ── Entry point ────────────────────────────────────────────────────────────
 
-ORDER_TAGGING_KEY = "order_tagging_since_ms"
-
-
-def _init_order_tagging() -> None:
-    """
-    The bot cancels only its own orders (executor.is_bot_order): tagged ones,
-    plus untagged ones older than the moment tagging began — those predate
-    the tag and were placed by the bot. That moment is recorded once.
-    """
-    try:
-        raw = db.get_state(ORDER_TAGGING_KEY)
-        if raw is None:
-            raw = str(int(time.time() * 1000))
-            db.set_state(ORDER_TAGGING_KEY, raw)
-        executor.ORDER_TAGGING_SINCE_MS = int(raw)
-    except Exception as exc:
-        logger.warning("Order tagging start unknown (%s) — untagged orders will be "
-                       "left alone", exc)
-
-
 def main():
     global exchange, tg_app
 
@@ -2661,13 +2792,21 @@ def main():
         sys.exit(1)
 
     db.init()
+    try:
+        refused = account.check()       # one database, one trading account
+    except Exception as exc:
+        refused = f"couldn't check which account this database belongs to ({exc})"
+    if refused:
+        logger.error("Not starting: %s", refused)
+        sys.exit(1)
     risk_settings.load()   # /risk overrides survive restarts
-    _init_order_tagging()
     try:
         exchange = md.get_exchange()
     except RuntimeError as exc:         # e.g. TESTNET=true on Binance.US
         logger.error("%s", exc)
         sys.exit(1)
+    executor.PENDING_HOOK = _persist_pending   # every order's intent is saved first
+    _reconcile_pending()                        # settle any left from a crash or halt
 
     logger.info(
         "Exchange: %s %s | Symbol: %s | Interval: %dh",

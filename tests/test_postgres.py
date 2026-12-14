@@ -89,6 +89,21 @@ class Postgres(unittest.TestCase):
         self.assertIn("DOGE/USDT", db.list_position_symbols())
         self.assertNotIn("Xfake", " ".join(db.list_position_symbols()))
 
+    def test_trading_history_is_detected(self):
+        for k in ("spec_sleeve", "paper_account"):
+            db.clear_state(k)
+        db._execute("DELETE FROM trades")
+        db._execute("DELETE FROM bot_state WHERE k LIKE 'position%%'")
+        db.set_state("positionXfake", "{}")           # _ is literal in the LIKE
+        db.set_state("halted", "x")                   # a halt alone isn't history
+        self.assertFalse(db.has_trading_history())
+        db.set_state("paper_account", "{}")
+        self.assertTrue(db.has_trading_history())
+        db.clear_state("paper_account")
+        db.update_position("DOGE/USDT", "buy", 1.0, 1.0)
+        self.assertTrue(db.has_trading_history())
+        db.clear_state("halted")
+
     def test_trades_round_trip_like_mysql(self):
         tid = db.log_trade({"action": "buy", "success": True, "amount_usd": 7.5,
                             "btc_amount": 61.234},

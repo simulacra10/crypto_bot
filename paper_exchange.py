@@ -172,13 +172,19 @@ class PaperExchange:
             self._add(quote, cost - fee["cost"])
         ts = ts or int(time.time() * 1000)
         trade = {"id": f"t-{order_id}", "order": order_id, "symbol": symbol, "side": side,
-                 "amount": qty, "price": price, "cost": cost, "fee": fee, "timestamp": ts}
+                 "amount": qty, "price": price, "cost": cost, "fee": fee, "timestamp": ts,
+                 "clientOrderId": cid}
         self._state["trades"].append(trade)
-        return {"id": order_id, "clientOrderId": cid, "symbol": symbol, "type": "market",
-                "side": side, "status": "closed", "amount": qty, "filled": qty,
-                "remaining": 0.0, "price": price, "average": price, "cost": cost,
-                "fee": fee, "fees": [fee], "timestamp": ts, "trades": [trade],
-                "info": {"paper": True}}
+        return self._filled_order(trade)
+
+    @staticmethod
+    def _filled_order(trade: dict) -> dict:
+        return {"id": trade["order"], "clientOrderId": trade.get("clientOrderId"),
+                "symbol": trade["symbol"], "type": "market", "side": trade["side"],
+                "status": "closed", "amount": trade["amount"], "filled": trade["amount"],
+                "remaining": 0.0, "price": trade["price"], "average": trade["price"],
+                "cost": trade["cost"], "fee": trade["fee"], "fees": [trade["fee"]],
+                "timestamp": trade["timestamp"], "trades": [trade], "info": {"paper": True}}
 
     # ── stops: trigger on real candles ───────────────────────────────────────
     def _settle(self, force: bool = False):
@@ -375,6 +381,24 @@ class PaperExchange:
                     self._save()
                     return dict(o)
             raise ccxt.OrderNotFound(f"paper: no open order {id}")
+
+    def fetch_order(self, id: str | None, symbol: str | None = None, params=None) -> dict:
+        """By order id, or by client id (params origClientOrderId), as on Binance."""
+        cid = (params or {}).get("origClientOrderId")
+
+        def match(x, oid):
+            return (symbol is None or x["symbol"] == symbol) and (
+                (cid is not None and x.get("clientOrderId") == cid)
+                or (id is not None and oid == id))
+        with self._lock:
+            self._settle()
+            for o in self._state["orders"]:
+                if match(o, o["id"]) and o["status"] != "closed":   # resting or cancelled
+                    return dict(o)
+            for t in self._state["trades"]:
+                if match(t, t["order"]):
+                    return self._filled_order(t)
+            raise ccxt.OrderNotFound(f"paper: no order {id or cid}")
 
     def fetch_my_trades(self, symbol: str | None = None, since: int | None = None,
                         limit=None, params=None) -> list[dict]:

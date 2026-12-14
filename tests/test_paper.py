@@ -227,10 +227,17 @@ class Modes(unittest.TestCase):
         self.assertEqual(self.mode(), ("paper", True))                       # the default
         self.assertEqual(self.mode(TESTNET="false"), ("paper", True))        # paper still
         self.assertEqual(self.mode(PAPER="", TESTNET="false"), ("paper", True))
-        self.assertEqual(self.mode(PAPER="no", TESTNET="false"), ("paper", True))  # only "false"
         self.assertEqual(self.mode(PAPER="false", TESTNET="false"), ("live", False))
         self.assertEqual(self.mode(EXCHANGE="binance"), ("paper", True))
         self.assertEqual(self.mode(EXCHANGE="binance", PAPER="false"), ("testnet", True))
+
+    def test_a_typo_never_means_live(self):
+        """Re-audit: with PAPER=false, any TESTNET value but "true" meant live."""
+        for env in ({"PAPER": "false", "TESTNET": "ture"}, {"PAPER": "flase"},
+                    {"PAPER": "false", "TESTNET": "yes"}):
+            with self.subTest(env=env), self.assertRaises(ValueError):
+                self.mode(**env)
+        self.assertEqual(self.mode(PAPER=" FALSE ", TESTNET="False"), ("live", False))
 
     def test_paper_mode_never_uses_your_keys(self):
         with mock.patch.multiple(config, PAPER=True, BINANCE_API_KEY="k", BINANCE_SECRET="s"), \
