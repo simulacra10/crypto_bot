@@ -31,6 +31,7 @@ Telegram commands (coin research):
 """
 import asyncio
 import datetime
+import time
 import json
 import logging
 import sys
@@ -50,6 +51,7 @@ from telegram.ext import (
 import config
 import risk_settings
 import spec_sleeve
+import spec_suggest
 import market_data as md
 import claude_analyzer
 import executor
@@ -571,7 +573,9 @@ _SCALE_LABEL = {0.5: "½×", 1.0: "1×", 2.0: "2×"}
 
 
 def _approval_keyboard(conf_id: str, preview: dict | None,
-                       size_options: dict[float, dict] | None) -> InlineKeyboardMarkup:
+                       size_options: dict[float, dict] | None,
+                       execute_label: str = "✅ Execute",
+                       cancel_label: str = "❌ Cancel") -> InlineKeyboardMarkup:
     """
     ✅ Execute (1×) and ❌ Cancel, plus ½× / 2× buttons for each alternative
     size whose dry run succeeded AND differs from 1× — after the coin's
@@ -579,7 +583,7 @@ def _approval_keyboard(conf_id: str, preview: dict | None,
     out the same as 1×, and a button that changes nothing is misleading.
     """
     base_usd = (preview or {}).get("planned_usd")
-    execute_lbl = f"✅ Execute ${base_usd:.2f}" if base_usd else "✅ Execute"
+    execute_lbl = f"{execute_label} ${base_usd:.2f}" if base_usd else execute_label
     rows = []
     alts, seen = [], {round(base_usd or 0, 2)}
     for mult, action in ((0.5, "half"), (2.0, "double")):
@@ -596,7 +600,7 @@ def _approval_keyboard(conf_id: str, preview: dict | None,
         rows.append(alts)
     rows.append([
         InlineKeyboardButton(execute_lbl, callback_data=f"approve_{conf_id}"),
-        InlineKeyboardButton("❌ Cancel", callback_data=f"reject_{conf_id}"),
+        InlineKeyboardButton(cancel_label, callback_data=f"reject_{conf_id}"),
     ])
     return InlineKeyboardMarkup(rows)
 
@@ -771,6 +775,10 @@ async def run_cycle():
         await _run_asset_cycle(symbol, snap=btc_snap if symbol == config.SYMBOL else None)
     await _manage_unlisted_positions()
     await _manage_spec_positions()
+    try:   # 7/30-day returns of past suggestions (the forward record)
+        await asyncio.to_thread(spec_suggest.update_outcomes, exchange)
+    except Exception as exc:
+        logger.debug("Suggestion outcome update failed: %s", exc)
 
 
 async def _manage_unlisted_positions() -> None:
@@ -1206,6 +1214,7 @@ async def _loop():
                 await _send_daily_briefing()
             except Exception:
                 logger.debug("Daily briefing failed")
+        await _maybe_daily_spec_scan()
 
         # Exchange-error circuit breaker: a cycle that raises must not kill
         # the loop silently (the process would look healthy while trading is
@@ -1639,6 +1648,7 @@ async def cmd_newcoins(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
 
     summary = coin_researcher.format_scan_summary(reports)
     await update.message.reply_text(summary, parse_mode="MarkdownV2")
+    _background(_suggest_from_reports(reports))   # "buy" picks that pass the filters
 
     # Send full report + watchlist button for each 'buy' or 'watch' verdict
     for r in reports:
@@ -1880,21 +1890,34 @@ async def _say(text: str) -> None:
             logger.error("Telegram send failed: %s", exc)
 
 
-async def _ask_approval(text: str, usd: float | None, timeout: int = 300) -> bool:
-    """✅/❌ approval for a plain-text prompt (spec trades). True = approved."""
+async def _ask_choice(text: str, usd: float | None, timeout: int = 300,
+                      size_options: dict[float, float] | None = None,
+                      execute_label: str = "✅ Execute",
+                      cancel_label: str = "❌ Cancel") -> float | None:
+    """
+    Plain-text prompt with ✅ / ❌ (and ½× / 2× when `size_options` maps those
+    multipliers to dollar amounts). Returns the chosen multiplier, 0.0 if
+    rejected, None if it expired.
+    """
     conf_id = str(uuid_mod.uuid4())
     event = asyncio.Event()
     verdict = {"approved": False, "scale": 0.0}
     _pending[conf_id] = (event, verdict)
-    keyboard = _approval_keyboard(conf_id, {"planned_usd": usd} if usd else None, None)
+    previews = {m: {"success": True, "planned_usd": u} for m, u in (size_options or {}).items()}
+    keyboard = _approval_keyboard(conf_id, {"planned_usd": usd} if usd else None, previews,
+                                  execute_label=execute_label, cancel_label=cancel_label)
     sent = await tg_app.bot.send_message(chat_id=config.TELEGRAM_CHAT_ID, text=text,
                                          reply_markup=keyboard)
     try:
         await asyncio.wait_for(event.wait(), timeout=timeout)
-        ok = verdict["approved"]
-        suffix = "\n\n✅ Executing…" if ok else "\n\n❌ Cancelled"
+        scale = verdict["scale"] if verdict["approved"] else 0.0
+        if scale:
+            chosen = usd if scale == 1.0 else (size_options or {}).get(scale)
+            suffix = "\n\n✅ Executing" + (f" ${chosen:.2f}…" if chosen else "…")
+        else:
+            suffix = "\n\n❌ " + cancel_label.lstrip("❌ ").strip()
     except asyncio.TimeoutError:
-        ok, suffix = False, "\n\n⏰ Expired — nothing done"
+        scale, suffix = None, "\n\n⏰ Expired — nothing done"
     finally:
         _pending.pop(conf_id, None)
     try:
@@ -1902,7 +1925,12 @@ async def _ask_approval(text: str, usd: float | None, timeout: int = 300) -> boo
                                            message_id=sent.message_id, text=text + suffix)
     except Exception:
         pass
-    return ok
+    return scale
+
+
+async def _ask_approval(text: str, usd: float | None, timeout: int = 300) -> bool:
+    """✅/❌ approval for a plain-text prompt (spec trades). True = approved."""
+    return bool(await _ask_choice(text, usd, timeout=timeout))
 
 
 async def _spec_open_flow(base: str, usd: float, stop_pct, tp_pct) -> None:
@@ -2049,6 +2077,151 @@ async def _manage_spec_positions() -> None:
                              reason=f"take-profit +{pos['tp_pct']:.0%} you set")
 
 
+# ── Bot-suggested spec trades (spec_suggest.py) ─────────────────────────────
+
+_last_spec_scan_date = ""
+
+
+def _sleeve_on() -> bool:
+    try:
+        return risk_settings.spec_budget(_core_portfolio()["total_usd"]) > 0
+    except Exception:
+        return False
+
+
+async def _offer_suggestion(report: dict) -> None:
+    """Size + check a researched coin, send it to you, act on your choice."""
+    def prep():
+        records = spec_suggest.load()
+        if spec_suggest.sent_today(records) >= config.SPEC_SUGGEST_MAX_PER_DAY:
+            raise ValueError("daily suggestion limit reached")
+        reason = spec_suggest.blocked_reason(f"{str(report['symbol']).upper()}/USDT", records)
+        if reason:
+            raise ValueError(reason)
+        core = _core_portfolio()
+        sugg = spec_suggest.build(exchange, report, core["total_usd"], core["usdt"])
+        spec_suggest.record(sugg)
+        return sugg
+    try:
+        sugg = await asyncio.to_thread(prep)
+    except ValueError as exc:
+        logger.info("Spec suggestion for %s dropped: %s", report.get("symbol"), exc)
+        return
+    except Exception:
+        logger.exception("Spec suggestion for %s failed", report.get("symbol"))
+        return
+
+    plan = sugg.plan
+    db.log_event("spec_suggestion", f"{plan.symbol} suggested (score {report.get('investment_score')})",
+                 data={"id": sugg.id, "symbol": plan.symbol, "usd": plan.usd, "price": plan.price,
+                       "score": report.get("investment_score")})
+    scale = await _ask_choice(spec_suggest.describe(sugg), plan.usd,
+                              timeout=config.SPEC_SUGGEST_TTL_HOURS * 3600,
+                              size_options=sugg.size_options,
+                              execute_label="✅ Take it", cancel_label="❌ Dismiss")
+    if not scale:
+        status = "expired" if scale is None else "dismissed"
+        spec_suggest.mark(sugg.id, status, decided_at=int(time.time()))
+        return
+
+    usd = plan.usd if scale == 1.0 else sugg.size_options[scale]
+    base = plan.symbol.split("/")[0]
+
+    def recheck():
+        core = _core_portfolio()
+        fresh = spec_sleeve.check_open(exchange, base, usd, plan.stop_pct, plan.tp_pct,
+                                       core["total_usd"], core["usdt"])
+        reason = spec_suggest.drift_reason(sugg, fresh.price)
+        if reason:
+            raise ValueError(reason)
+        return fresh
+    try:
+        fresh = await asyncio.to_thread(recheck)
+    except ValueError as exc:
+        spec_suggest.mark(sugg.id, "refused", decided_at=int(time.time()), reason=str(exc))
+        await _say(f"⚠️ {plan.symbol} not bought — {exc}")
+        return
+
+    result = await asyncio.to_thread(executor.spec_buy, exchange, fresh.symbol, fresh.usd,
+                                     fresh.price, fresh.stop_pct, fresh.stop_type)
+    await _check_execution_health(result, fresh.symbol)
+    if not result["success"]:
+        spec_suggest.mark(sugg.id, "failed", decided_at=int(time.time()), reason=result.get("error"))
+        await _say(f"⚠️ Spec buy of {fresh.symbol} failed: {result.get('error')}")
+        return
+    spec_sleeve.record_open(fresh.symbol, result["btc_amount"], result["amount_usd"],
+                            fresh.stop_pct, fresh.tp_pct)
+    spec_suggest.mark(sugg.id, "taken", decided_at=int(time.time()),
+                      usd=round(result["amount_usd"], 2), scale=scale)
+    db.log_event("spec_trade", f"{fresh.symbol} BUY ${result['amount_usd']:.2f} (suggested)",
+                 data={"symbol": fresh.symbol, "action": "buy", "usd": result["amount_usd"],
+                       "qty": result["btc_amount"], "price": result.get("fill_price"),
+                       "suggestion": sugg.id, "scale": scale})
+    msg = (f"🎲 Bought {result['btc_amount']:.8g} {base} for ${result['amount_usd']:.2f} "
+           f"@ ${result.get('fill_price', fresh.price):,.8g}")
+    msg += (f"\nStop −{fresh.stop_pct:.0%} placed, take-profit +{fresh.tp_pct:.0%}"
+            if result["stop_protected"] else
+            "\n⚠️ The stop was REJECTED by the exchange — /spec close " + base + " or check orders")
+    await _say(msg)
+
+
+async def _suggest_from_reports(reports: list[dict]) -> None:
+    """Offer each researched coin that passes the filters (from /newcoins or the daily scan)."""
+    if not await asyncio.to_thread(_sleeve_on):
+        return
+    records = await asyncio.to_thread(spec_suggest.load)
+    for r in reports:
+        if not spec_suggest.passes_research(r):
+            continue
+        reason = await asyncio.to_thread(spec_suggest.prefilter, exchange, str(r["symbol"]),
+                                         r.get("price_usd"), records)
+        if reason:
+            logger.info("Spec suggestion: %s filtered — %s", r.get("symbol"), reason)
+            continue
+        _background(_offer_suggestion(r))
+
+
+def _scan_for_suggestions() -> list[dict]:
+    """Daily: CoinGecko candidates → code filters → Claude research (capped)."""
+    records = spec_suggest.load()
+    if spec_suggest.sent_today(records) >= config.SPEC_SUGGEST_MAX_PER_DAY:
+        return []
+    reports = []
+    for c in coin_researcher.get_new_coins():
+        if len(reports) >= config.SPEC_SUGGEST_MAX_RESEARCH:
+            break
+        reason = spec_suggest.prefilter(exchange, c["symbol"], c.get("price"), records)
+        if reason:
+            logger.info("Spec scan: %s filtered — %s", c["symbol"], reason)
+            continue
+        detail = coin_researcher.fetch_coin_detail(c["id"])
+        report = coin_researcher.research_coin(detail) if detail else None
+        if report:
+            report["_db_id"] = coin_researcher.save_research(report)
+            reports.append(report)
+    return reports
+
+
+async def _daily_spec_scan() -> None:
+    try:
+        reports = await asyncio.to_thread(_scan_for_suggestions)
+        logger.info("Spec scan: %d coin(s) researched", len(reports))
+        await _suggest_from_reports(reports)
+    except Exception:
+        logger.exception("Daily spec scan failed")
+
+
+async def _maybe_daily_spec_scan() -> None:
+    """Once a day, only while the sleeve has a budget (research costs money)."""
+    global _last_spec_scan_date
+    today = datetime.date.today().isoformat()
+    if today == _last_spec_scan_date:
+        return
+    _last_spec_scan_date = today
+    if await asyncio.to_thread(_sleeve_on):
+        _background(_daily_spec_scan())
+
+
 def _spec_status_text() -> str:
     state = _spec_state()
     core = _core_portfolio()
@@ -2074,6 +2247,8 @@ async def cmd_spec(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     try:
         if not args:
             text = await asyncio.to_thread(_spec_status_text)
+        elif args[0].lower() in ("suggestions", "picks"):
+            text = spec_suggest.describe_record(await asyncio.to_thread(spec_suggest.load))
         elif args[0].lower() == "reset":
             old = spec_sleeve.reset_losses()
             db.log_event("spec_trade", f"realised P&L reset (was {old:+.2f})")

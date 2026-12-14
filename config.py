@@ -166,6 +166,19 @@ RISK_CEILINGS = {
 SPEC_DEFAULT_STOP_PCT     = 0.25        # exit when /spec names none ("nostop" to skip)
 SPEC_STOP_LIMIT_GAP       = 0.03        # STOP_LOSS_LIMIT fallback: limit 3% under trigger
 SPEC_MIN_QUOTE_VOLUME_USD = 1_000_000   # thinner 24h volume → warning in the prompt
+# Bot-suggested spec trades (spec_suggest.py) — never executed without you.
+SPEC_SUGGEST_MAX_PER_DAY      = 2       # suggestions sent per calendar day
+SPEC_SUGGEST_COOLDOWN_DAYS    = 7       # after you dismiss a coin
+SPEC_SUGGEST_MIN_SCORE        = 70      # Claude research score (verdict must be "buy")
+SPEC_SUGGEST_MIN_VOLUME_USD   = 1_000_000   # Binance 24h volume — HARD filter here
+SPEC_SUGGEST_MIN_AGE_DAYS     = 14      # days of trading history on Binance
+SPEC_SUGGEST_PRICE_MATCH_PCT  = 0.05    # CoinGecko vs Binance price (ticker collisions)
+SPEC_SUGGEST_BUDGET_SHARE     = 0.40    # proposed size: this share of the budget…
+SPEC_SUGGEST_TP_PCT           = 0.50    # …with this take-profit (stop: SPEC_DEFAULT_STOP_PCT)
+SPEC_SUGGEST_TTL_HOURS        = 12      # buttons stay live this long
+SPEC_SUGGEST_MAX_DRIFT_PCT    = 0.10    # refuse if price moved more since the suggestion
+SPEC_SUGGEST_MAX_RESEARCH     = 3       # Claude research calls per daily scan
+
 # Never spec-tradeable: stablecoins / fiat / wrapped tokens (no upside, or a
 # duplicate of a core coin). Leveraged tokens (…UP/DOWN/BULL/BEAR) are
 # refused by pattern in spec_sleeve.py.
