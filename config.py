@@ -53,7 +53,9 @@ LUNARCRUSH_API_KEY = os.getenv("LUNARCRUSH_API_KEY", "")
 TESTNET = os.getenv("TESTNET", "true").lower() == "true"
 SYMBOL  = "BTC/USDT"
 
-# Multi-asset trading — ETH alongside BTC
+# Anchors: analysed EVERY cycle, whatever their rank (BTC drives the market
+# context, the ML model and the grid). Other universe coins are picked per
+# cycle by coin_selection.py.
 SYMBOLS = ["BTC/USDT", "ETH/USDT"]
 
 # The coins the bot may trade ON ITS OWN (universe.py validates them against
@@ -61,13 +63,20 @@ SYMBOLS = ["BTC/USDT", "ETH/USDT"]
 # entry, else DEFAULT_ASSET_LIMITS (the alt tier: $6–8 a trade, ≤15% of the
 # portfolio). Universe coins can't be spec-traded — the sleeve and the core
 # strategy would cancel each other's stops. Stablecoins, wrapped and
-# leveraged tokens never belong here. Until per-cycle selection lands, the
-# cycle still analyses SYMBOLS only (each must also be in UNIVERSE).
+# leveraged tokens never belong here.
 UNIVERSE = [
     "BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "BNB/USDT",
     "DOGE/USDT", "ADA/USDT", "AVAX/USDT", "LINK/USDT", "TON/USDT",
 ]
 UNIVERSE_MIN_QUOTE_VOLUME_USD = 20_000_000   # Binance 24h volume; skipped on testnet
+
+# Per-cycle selection (coin_selection.py): each cycle analyses the anchors
+# (SYMBOLS), every open position, and the top CYCLE_TOP_N universe coins by
+# momentum — strongest first. Each analysed coin costs 3 Claude calls.
+CYCLE_TOP_N        = 3
+MAX_OPEN_POSITIONS = 4      # coins the bot may hold at once; a buy that would
+                            # open a 5th is refused (spec positions don't count)
+POSITION_DUST_USD  = 1.0    # a tracked position worth less is treated as closed
 ASSET_CONFIG = {
     "BTC/USDT": {
         "base": "BTC",

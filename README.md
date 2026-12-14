@@ -49,7 +49,7 @@ An **open-source AI cryptocurrency trading bot** built with **Claude AI (Anthrop
 - **ML Stacking Ensemble** — XGBoost + LightGBM meta-learner with 86% accuracy, trained on 5000+ candles across 3 timeframes
 - **HMM 5-State Regime Detection** — Hidden Markov Model classifies market as strong_trend, weak_trend, range, high_vol, or crash with 3-bar persistence filter
 - **15+ Data Sources** — Technical indicators, derivatives, news, social sentiment, on-chain, options, whale monitoring, macro correlations, MVRV-Z score
-- **Multi-Asset Trading** — BTC/USDT and ETH/USDT with independent analysis cycles
+- **Multi-Asset Trading** — a checked allowlist of 10 liquid coins (`config.UNIVERSE`). Each cycle analyses BTC and ETH, every coin the bot holds, and the top 3 of the rest by momentum, strongest first
 - **Self-Learning Loop** — Grades each decision against its outcome (default 12h window), turns mistakes into one-line lessons, and injects them into future Claude prompts
 
 ### Risk Management
@@ -199,7 +199,8 @@ All Claude API calls are **logged** to the database with full prompt + response 
 | **Live Approval** | Telegram ✅/❌ buttons for every trade in live mode |
 | **Grid/DCA Strategy** | Auto-activates during sideways regime (BB < 6%, RSI 35-65) |
 | **Flash Crash Detection** | >2% drop in 5min → emergency alert + immediate analysis |
-| **Allocation Caps** | BTC max 60%, ETH max 25%, total crypto max 80% |
+| **Allocation Caps** | BTC max 60%, ETH max 25%, other coins max 15% each, total crypto max 80% |
+| **Position Limit** | At most 4 coins held at once (`MAX_OPEN_POSITIONS`); a buy that would open a 5th is refused, and new coins stop being analysed until one closes |
 
 ---
 
@@ -254,7 +255,7 @@ Dashboard repo: [crypto_bot_dashboard](https://github.com/dineshstack/crypto_bot
 | `/stop` | Pause the bot |
 | `/status` | Portfolio snapshot + live WebSocket data |
 | `/risk` | View or change risk limits (per trade, per coin, total crypto, tighter circuit breakers) within hard ceilings set in `config.RISK_CEILINGS` |
-| `/universe` | The coins the bot may trade on its own (`config.UNIVERSE`), checked against Binance at startup — pair listed and trading, minimum order within the coin's max trade, ≥ $20M daily volume — and why any were dropped. Universe coins can't be spec-traded |
+| `/universe` | The coins the bot may trade on its own (`config.UNIVERSE`), checked against Binance at startup — pair listed and trading, minimum order within the coin's max trade, ≥ $20M daily volume — and why any were dropped; plus which coins the last cycle analysed and why (anchor, held, top 3), their momentum scores, and open positions out of the limit. Universe coins can't be spec-traded |
 | `/spec` | Speculative sleeve: `/spec PEPE 8 stop 30 tp 50` buys a coin you choose inside its own budget (`/risk spec_budget $20` or `10%`), with an exit you pick; spec losses never trip the main circuit breakers. `/spec close PEPE`, `/spec` for status. While the sleeve has a budget the bot also **suggests** spec trades once a day (new/trending coins that pass code filters and score ≥70 in Claude research) — never bought without your ✅; `/spec suggestions` shows how its picks did |
 | `/analyze` | Trigger immediate analysis |
 | `/history` | Last 5 trades with outcomes |
@@ -367,7 +368,9 @@ crypto_bot/
 ├── database.py             # PostgreSQL data layer
 ├── api_server.py           # FastAPI REST API (20+ endpoints)
 ├── ws_stream.py            # WebSocket real-time data + anomaly detection
-├── multi_asset.py          # ETH/USDT support
+├── multi_asset.py          # Per-coin snapshots + whole-portfolio valuation
+├── universe.py            # Tradable allowlist, checked against Binance at startup
+├── coin_selection.py      # Per-cycle coin ranking + position limit
 ├── analytics.py            # Performance metrics (Sharpe, Sortino, etc.)
 ├── coin_screener.py        # Top 50 coin momentum screening
 ├── report_generator.py     # AI market report generation

@@ -122,7 +122,7 @@ class CycleHarness(unittest.TestCase):
                 _check_execution_health=nothing, _warn_if_unprotected=nothing,
                 request_confirmation=ok, exchange=mock.MagicMock(),
                 bot_active=True, baseline_usd=None, _sizing_scale=1.0,
-                _last_ml_prediction=None, _last_ml_price=None,
+                _last_ml_prediction=None, _last_ml_price=None, _selection=None,
             ),
             mock.patch.object(main.claude_analyzer, "analyze", side_effect=fake_analyze),
             mock.patch.object(main.executor, "execute", side_effect=fake_execute),

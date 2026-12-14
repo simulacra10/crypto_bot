@@ -48,6 +48,7 @@ from telegram.ext import (
     ContextTypes,
 )
 
+import coin_selection
 import config
 import risk_settings
 import spec_sleeve
@@ -105,6 +106,10 @@ _sizing_scale:     float        = 1.0    # position-size multiplier (halved at 1
 _weekly_start_usd: float | None = None   # portfolio at start of current ISO week
 _weekly_key:       str          = ""     # ISO year-week when _weekly_start_usd was recorded
 _cycle_failures:   int          = 0      # consecutive failed analysis cycles
+
+# The coins the last cycle chose to analyse (coin_selection.py); None until
+# the first cycle — the anchors (config.SYMBOLS) run until then.
+_selection: coin_selection.Selection | None = None
 
 # Execution-health window: True/False for whether each recently SUBMITTED
 # order actually filled. Gate-skips (Low USDT, allocation cap, R:R, dust)
@@ -756,9 +761,34 @@ def _core_portfolio() -> dict:
 
 
 def _cycle_symbols() -> list[str]:
-    """Coins analysed this cycle: SYMBOLS that passed universe validation."""
+    """Coins analysed this cycle, in run order: the last selection, else the
+    anchors (SYMBOLS) — only coins that passed universe validation."""
     ok = set(universe.tradable())
-    return [s for s in config.SYMBOLS if s in ok]
+    chosen = _selection.symbols if _selection else config.SYMBOLS
+    return [s for s in chosen if s in ok]
+
+
+def _open_positions(core_port: dict) -> list[str]:
+    """Coins the bot bought and still holds (MAX_OPEN_POSITIONS counts these)."""
+    return coin_selection.open_positions(core_port, list(db.list_position_symbols()))
+
+
+def _select_coins() -> coin_selection.Selection:
+    """Rank the universe and pick this cycle's coins (blocking: run in a thread)."""
+    core = _core_portfolio()
+    positions = _open_positions(core)
+    tradable = universe.tradable()
+    ranking = coin_selection.rank(exchange, tradable)
+    sel = coin_selection.select(ranking, tradable, config.SYMBOLS, positions,
+                                set(_spec_state()["positions"]))
+    logger.info("Selected %s (open positions %d/%d%s)",
+                ", ".join(f"{s.split('/')[0]}[{sel.why[s]}]" for s in sel.symbols),
+                len(positions), config.MAX_OPEN_POSITIONS, ", full" if sel.full else "")
+    db.log_event("selection", ", ".join(s.split("/")[0] for s in sel.symbols),
+                 data={"symbols": sel.symbols, "why": sel.why,
+                       "scores": {r.symbol: r.score for r in sel.ranking},
+                       "open_positions": positions})
+    return sel
 
 
 def _stream_symbols() -> list[str]:
@@ -792,8 +822,9 @@ async def _validate_universe() -> str:
 
 async def run_cycle():
     """
-    One full interval: portfolio-wide checks once, then one asset cycle per
-    symbol in config.SYMBOLS (same pipeline for every asset).
+    One full interval: portfolio-wide checks once, then the coins for this
+    cycle are chosen (coin_selection.py) and each runs the same pipeline,
+    strongest first.
 
     Previously BTC and ETH each had their own ~200-line copy of the pipeline,
     which drifted: ETH got BTC's ML prediction, never logged refused/rejected
@@ -804,9 +835,14 @@ async def run_cycle():
     was swallowed here and that breaker could never trip. Per-asset failures
     are contained so one asset can't block the others.
     """
+    global _selection
     btc_snap = await _portfolio_phase()
     if btc_snap is None:
         return
+    try:   # which coins to analyse: anchors + open positions + the top N
+        _selection = await asyncio.to_thread(_select_coins)
+    except Exception as exc:
+        logger.warning("Coin selection failed (%s) — reusing the last one", exc)
     try:   # live streams follow the coins traded / held (no-op when unchanged)
         await ws_stream.resubscribe(await asyncio.to_thread(_stream_symbols))
     except Exception as exc:
@@ -823,10 +859,10 @@ async def run_cycle():
 
 async def _manage_unlisted_positions() -> None:
     """
-    Positions the bot holds in coins that are no longer in config.SYMBOLS
-    (dropped from the list, or later a spec trade) still need their exit:
-    run the take-profit check for each. No analysis and no new buys — the
-    resting stop-loss stays on the exchange as before.
+    Tracked positions not analysed this cycle (a coin dropped from the
+    universe) still need their exit: run the take-profit check for each. No
+    analysis and no new buys — the resting stop-loss stays on the exchange
+    as before. (Spec positions have their own ledger and aren't tracked here.)
     """
     try:
         cycle = set(_cycle_symbols())
@@ -966,10 +1002,18 @@ def _apply_timeframe_gate(decision: dict, snap: dict, base: str) -> None:
                        "tf_1d": snap.get("tf_regime_1d")})
 
 
-def _apply_allocation_caps(decision: dict, base: str, cfg: dict, full_port: dict) -> None:
-    """Block a buy when this asset, or total crypto, is at its cap. Uses the
-    whole portfolio: the executor's own cap only sees one asset + USDT."""
+def _apply_allocation_caps(decision: dict, base: str, cfg: dict, full_port: dict,
+                           positions: list[str] | None = None) -> None:
+    """Block a buy when this asset, or total crypto, is at its cap, or when it
+    would open one coin more than MAX_OPEN_POSITIONS. Uses the whole
+    portfolio: the executor's own cap only sees one asset + USDT."""
     if decision["action"] != "buy":
+        return
+    full = coin_selection.blocks_new_position(f"{base}/USDT", positions or [])
+    if full:
+        decision["action"] = "hold"
+        decision["reason"] = f"Position limit: {full} — was: {decision['reason']}"
+        logger.info("%s position limit: buy blocked (%s)", base, full)
         return
     total_usd = full_port["total_usd"]
     held_usd = full_port["holdings"].get(base, {}).get("usd_value", 0)
@@ -1060,7 +1104,7 @@ async def _run_asset_cycle(symbol: str, snap: dict | None = None) -> None:
         # whether caps/approval let the bot itself act on it)
         await _maybe_gate_alert(decision, snap)
 
-        _apply_allocation_caps(decision, base, cfg, full_port)
+        _apply_allocation_caps(decision, base, cfg, full_port, _open_positions(full_port))
 
         # In LIVE mode, get human approval before any buy/sell — show the
         # ACTUAL executed size (risk-managed + min-notional bump), not
@@ -2318,9 +2362,7 @@ async def cmd_universe(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     """/universe — which coins the bot may trade on its own, and why any were dropped."""
     if not _auth(update):
         return
-    text = universe.describe()
-    traded = ", ".join(s.split("/")[0] for s in _cycle_symbols()) or "none"
-    text += f"\n\nAnalysed each cycle: {traded}"
+    text = universe.describe() + "\n\n" + coin_selection.describe(_selection)
     await update.message.reply_text(text)
 
 
@@ -2365,7 +2407,7 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         "/stop     — pause the bot\n"
         "/status   — portfolio & market snapshot\n"
         "/risk     — view or change your risk limits\n"
-        "/universe — coins the bot may trade, and any dropped\n"
+        "/universe — coins the bot may trade, and which it analysed last cycle\n"
         "/spec     — speculative sleeve: your own risky trades, own budget\n"
         "/analyze  — run an immediate analysis\n"
         "/history  — last 5 trades with outcomes\n"
