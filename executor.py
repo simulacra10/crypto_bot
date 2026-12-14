@@ -15,6 +15,7 @@ import ccxt
 import config
 import ml_signal
 import risk_manager
+import risk_settings
 
 logger = logging.getLogger(__name__)
 
@@ -257,7 +258,7 @@ def _sized_amount(action: str, decision: dict, recommended_usd: float,
     # Ceiling AFTER every multiplier — size_scale can now exceed 1 (the
     # approval prompt's 2× button), and that must never lift a trade past
     # the coin's max (or the gate ceiling for a gate trade).
-    ceiling = config.MAX_GATE_TRADE_USD if gate else limits["max_trade_usd"]
+    ceiling = risk_settings.get("max_gate_trade") if gate else limits["max_trade_usd"]
     amount = min(amount, ceiling)
     return max(limits["min_trade_usd"], round(amount, 2)), gate
 
@@ -291,7 +292,7 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
     if gate_trade:
         logger.info(
             "Alpha-sleeve: validated ML gate — size $%.2f (base $%.2f x%.1f, cap $%.0f)",
-            amount, risk.recommended_usd, config.GATE_TRADE_MULT, config.MAX_GATE_TRADE_USD,
+            amount, risk.recommended_usd, config.GATE_TRADE_MULT, risk_settings.get("max_gate_trade"),
         )
 
     result = {

@@ -253,6 +253,7 @@ Dashboard repo: [crypto_bot_dashboard](https://github.com/dineshstack/crypto_bot
 | `/start` | Start the trading loop |
 | `/stop` | Pause the bot |
 | `/status` | Portfolio snapshot + live WebSocket data |
+| `/risk` | View or change risk limits (per trade, per coin, total crypto, tighter circuit breakers) within hard ceilings set in `config.RISK_CEILINGS` |
 | `/analyze` | Trigger immediate analysis |
 | `/history` | Last 5 trades with outcomes |
 | `/performance` | Full analytics report |

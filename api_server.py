@@ -34,6 +34,7 @@ def _clean(obj):
     return obj
 
 import config
+import risk_settings
 import database as db
 import analytics
 
@@ -626,6 +627,7 @@ def get_bot_health(x_api_key: str = Header(None)):
         except Exception:
             pass
 
+    risk_settings.load()   # this API runs in its own process — read /risk overrides
     return _clean({
         "portfolio_usd": latest_total,
         "session_peak_usd": peak,
@@ -636,9 +638,9 @@ def get_bot_health(x_api_key: str = Header(None)):
         "streak": f"{streak_len} {'win' if streak_type == 'win' else 'loss'}" if streak_type != "none" else "none",
         "risk_level": risk_level,
         "thresholds": {
-            "daily_loss_halt": config.DAILY_LOSS_HALT_PCT * 100,
+            "daily_loss_halt": risk_settings.get("daily_loss_halt") * 100,
             "drawdown_reduce": config.DRAWDOWN_REDUCE_PCT * 100,
-            "drawdown_halt": config.DRAWDOWN_HALT_PCT * 100,
+            "drawdown_halt": risk_settings.get("drawdown_halt") * 100,
             "consec_loss_halt": config.CONSECUTIVE_LOSS_HALT,
         },
         # Bot status fields (consumed by HealthBar in the dashboard)

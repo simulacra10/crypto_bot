@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import anthropic
 import config
+import risk_settings
 import database as db
 import news_fetcher
 import social_sentiment
@@ -528,7 +529,7 @@ def analyze(snapshot: dict, portfolio: dict, exchange=None) -> dict:
     # Clamp trade size to safety limits
     decision["trade_usd"] = max(
         config.MIN_TRADE_USD,
-        min(config.MAX_TRADE_USD, float(decision.get("trade_usd", config.BASE_TRADE_USD))),
+        min(risk_settings.get("max_trade"), float(decision.get("trade_usd", config.BASE_TRADE_USD))),
     )
     decision.setdefault("action", "hold")
     decision.setdefault("confidence", 0.5)

@@ -48,6 +48,7 @@ from telegram.ext import (
 )
 
 import config
+import risk_settings
 import market_data as md
 import claude_analyzer
 import executor
@@ -361,7 +362,7 @@ async def _check_circuit_breakers(total: float) -> bool:
         _session_peak_usd = total
 
     # 1. Daily loss gate — 3% intraday drop pauses trading for the rest of the day
-    if _daily_start_usd and total < _daily_start_usd * (1 - config.DAILY_LOSS_HALT_PCT):
+    if _daily_start_usd and total < _daily_start_usd * (1 - risk_settings.get("daily_loss_halt")):
         daily_loss_pct = (_daily_start_usd - total) / _daily_start_usd * 100
         logger.warning("Circuit breaker: daily loss %.1f%% — pausing bot", daily_loss_pct)
         db.log_event("circuit_breaker", f"Daily loss {daily_loss_pct:.1f}%", "warning",
@@ -377,7 +378,7 @@ async def _check_circuit_breakers(total: float) -> bool:
         return False
 
     # 1b. Weekly loss gate — 6% drop from the week's start halts until review
-    if _weekly_start_usd and total < _weekly_start_usd * (1 - config.WEEKLY_LOSS_HALT_PCT):
+    if _weekly_start_usd and total < _weekly_start_usd * (1 - risk_settings.get("weekly_loss_halt")):
         weekly_loss_pct = (_weekly_start_usd - total) / _weekly_start_usd * 100
         logger.warning("Circuit breaker: weekly loss %.1f%% — halting bot", weekly_loss_pct)
         db.log_event("circuit_breaker", f"Weekly loss {weekly_loss_pct:.1f}%", "warning",
@@ -409,7 +410,7 @@ async def _check_circuit_breakers(total: float) -> bool:
     # 3 & 4. Drawdown gates — measured from session peak
     drawdown = (_session_peak_usd - total) / _session_peak_usd if _session_peak_usd else 0.0
 
-    if drawdown >= config.DRAWDOWN_HALT_PCT:
+    if drawdown >= risk_settings.get("drawdown_halt"):
         logger.warning("Circuit breaker: critical drawdown %.1f%% — halting bot", drawdown * 100)
         db.log_event("circuit_breaker", f"Critical drawdown {drawdown:.1%}", "warning",
                      {"peak": _session_peak_usd, "current": total})
@@ -910,11 +911,11 @@ def _apply_allocation_caps(decision: dict, base: str, cfg: dict, full_port: dict
             f"— was: {decision['reason']}"
         )
         logger.info("%s allocation cap: buy blocked at %.1f%%", base, alloc * 100)
-    elif full_port["crypto_alloc_pct"] >= config.MAX_TOTAL_CRYPTO_PCT * 100:
+    elif full_port["crypto_alloc_pct"] >= risk_settings.get("max_crypto") * 100:
         decision["action"] = "hold"
         decision["reason"] = (
             f"Total crypto at {full_port['crypto_alloc_pct']:.0f}% "
-            f"(max {config.MAX_TOTAL_CRYPTO_PCT:.0%}) — was: {decision['reason']}"
+            f"(max {risk_settings.get('max_crypto'):.0%}) — was: {decision['reason']}"
         )
         logger.info("Total-crypto cap: %s buy blocked at %.1f%%",
                     base, full_port["crypto_alloc_pct"])
@@ -1828,6 +1829,36 @@ async def cmd_thesis(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"Thesis error: {e}")
 
 
+async def cmd_risk(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """
+    /risk                       — show every setting, its range and default
+    /risk max_trade 12          — change a global setting
+    /risk ETH max_alloc 20      — change a per-coin setting
+    /risk reset [setting]       — back to the configured default(s)
+    """
+    if not _auth(update):
+        return
+    args = list(ctx.args or [])
+    coins = [s.split("/")[0] for s in config.SYMBOLS]
+    try:
+        if not args:
+            text = risk_settings.describe(coins)
+        elif args[0].lower() == "reset":
+            label = risk_settings.reset(args[1:] or None)
+            text = f"↩️ Reset {label} to default."
+            db.log_event("risk_setting", f"reset {label}", data={"reset": args[1:] or "all"})
+        else:
+            label, old, new = risk_settings.set_value(args[:-1], args[-1])
+            text = f"✅ {label}: {old} → {new}"
+            db.log_event("risk_setting", f"{label}: {old} → {new}",
+                         data={"setting": label, "old": old, "new": new})
+            logger.info("Risk setting changed by user: %s %s → %s", label, old, new)
+    except ValueError as exc:
+        text = f"⚠️ {exc}"
+    # plain text: the table has $, %, () and . that MarkdownV2 would reject
+    await update.message.reply_text(text)
+
+
 async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
@@ -1836,6 +1867,7 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         "/start    — start the trading loop\n"
         "/stop     — pause the bot\n"
         "/status   — portfolio & market snapshot\n"
+        "/risk     — view or change your risk limits\n"
         "/analyze  — run an immediate analysis\n"
         "/history  — last 5 trades with outcomes\n"
         "/lessons  — lessons Claude has self-learned\n"
@@ -1874,6 +1906,7 @@ def main():
         sys.exit(1)
 
     db.init()
+    risk_settings.load()   # /risk overrides survive restarts
     exchange = md.get_exchange()
 
     logger.info(
@@ -1901,6 +1934,7 @@ def main():
     tg_app.add_handler(CommandHandler("screen",    cmd_screen))
     tg_app.add_handler(CommandHandler("report",    cmd_report))
     tg_app.add_handler(CommandHandler("thesis",    cmd_thesis))
+    tg_app.add_handler(CommandHandler("risk",      cmd_risk))
     tg_app.add_handler(CommandHandler("help",      cmd_help))
     tg_app.add_handler(CallbackQueryHandler(handle_callback))
 

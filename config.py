@@ -106,16 +106,23 @@ DEFAULT_ASSET_LIMITS = {
 def asset_limits(symbol: str | None) -> dict:
     """
     Effective per-coin trade limits: the coin's ASSET_CONFIG entry over
-    DEFAULT_ASSET_LIMITS, kept inside the absolute MIN/MAX_TRADE_USD.
+    DEFAULT_ASSET_LIMITS, with any /risk overrides, kept inside MIN_TRADE_USD
+    and the current global max trade.
     Sizing, the executor and the cycle all read limits through this, so a
     coin's max_trade_usd / max_alloc_pct are ENFORCED — they used to clamp
     only the advisory trade_usd while orders were sized from global limits.
     """
+    import risk_settings   # lazy: risk_settings imports config
+
     symbol = symbol or SYMBOL
     lim = {**DEFAULT_ASSET_LIMITS, **ASSET_CONFIG.get(symbol, {})}
     lim["base"] = lim.get("base") or symbol.split("/")[0]
+    # /risk overrides (per coin), already clamped to their allowed ranges
+    lim["max_trade_usd"] = risk_settings.coin_value(lim["base"], "max_trade", lim["max_trade_usd"])
+    lim["max_alloc_pct"] = risk_settings.coin_value(lim["base"], "max_alloc", lim["max_alloc_pct"])
+    max_trade = risk_settings.get("max_trade")
     lim["min_trade_usd"] = max(MIN_TRADE_USD, lim["min_trade_usd"])
-    lim["max_trade_usd"] = max(lim["min_trade_usd"], min(MAX_TRADE_USD, lim["max_trade_usd"]))
+    lim["max_trade_usd"] = max(lim["min_trade_usd"], min(max_trade, lim["max_trade_usd"]))
     return lim
 
 # Alpha-sleeve sizing: a validated ML gate (91.9% OOS win rate across 8
@@ -140,6 +147,17 @@ DRAWDOWN_REDUCE_PCT   = 0.10  # Halve position sizing at 10% drawdown from sessi
 DRAWDOWN_HALT_PCT     = 0.20  # Full halt at 20% drawdown from session peak
 CONSECUTIVE_LOSS_HALT = 5     # Pause after 5 consecutive losing trades
 CYCLE_FAILURE_HALT    = 3     # Halt after 3 consecutive failed analysis cycles
+
+# Hard ceilings for /risk (risk_settings.py). Telegram can move a setting
+# anywhere up to its ceiling; going higher is a deliberate code change here.
+# The circuit breakers have no entry: from chat they can only be TIGHTENED
+# (their ceiling is the value configured above).
+RISK_CEILINGS = {
+    "max_trade_usd":      30.0,   # any single trade
+    "max_gate_trade_usd": 45.0,   # ML-gate trade
+    "max_crypto_pct":     0.90,   # total crypto allocation
+    "coin_max_alloc_pct": 0.60,   # any one coin's share of the portfolio
+}
 
 # Bot behaviour
 ANALYSIS_INTERVAL_HOURS = 4   # Run Claude analysis every 4 hours
