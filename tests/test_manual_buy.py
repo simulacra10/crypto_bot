@@ -57,13 +57,21 @@ SNAP = {"symbol": BTC, "price": PRICE, "atr": 1000.0, "atr_pct": 2.0}
 
 class Parse(unittest.TestCase):
     def test_forms(self):
-        self.assertEqual(main.parse_buy(["btc", "100"]), ("BTC", 100.0, False))
-        self.assertEqual(main.parse_buy(["BTC", "$1,000"]), ("BTC", 1000.0, False))
-        self.assertEqual(main.parse_buy(["BTC/USDT", "50%"]), ("BTC", 0.5, True))
+        self.assertEqual(main.parse_buy(["btc", "100"]), ("BTC", 100.0, False, None, False))
+        self.assertEqual(main.parse_buy(["BTC", "$1,000"]), ("BTC", 1000.0, False, None, False))
+        self.assertEqual(main.parse_buy(["BTC/USDT", "50%"]), ("BTC", 0.5, True, None, False))
+        self.assertEqual(main.parse_buy(["BTC", "20", "stop", "15"]),
+                         ("BTC", 20.0, False, 0.15, False))
+        self.assertEqual(main.parse_buy(["BTC", "50%", "STOP", "12.5%"]),
+                         ("BTC", 0.5, True, 0.125, False))
+        self.assertEqual(main.parse_buy(["BTC", "20", "nostop"]), ("BTC", 20.0, False, None, True))
 
     def test_errors(self):
         for args in ([], ["BTC"], ["BTC", "lots"], ["BTC", "0"], ["BTC", "150%"],
-                     ["BTC", "-5"], ["BTC", "10", "extra"]):
+                     ["BTC", "-5"], ["BTC", "10", "extra"], ["BTC", "10", "stop"],
+                     ["BTC", "10", "stop", "0"], ["BTC", "10", "stop", "100"],
+                     ["BTC", "10", "stop", "x"], ["BTC", "10", "tp", "5"],
+                     ["BTC", "10", "nostop", "stop", "5"]):
             with self.assertRaises(ValueError, msg=args):
                 main.parse_buy(args)
 
@@ -115,6 +123,44 @@ class ManualBuyOrder(unittest.TestCase):
         entry = executor.JOURNAL.get(r["journal_id"])
         self.assertTrue(entry["manual"])                         # recovery knows it's yours
         self.assertEqual(entry["book"], "core")
+        self.assertEqual(stop["type"], "STOP_LOSS_LIMIT")         # the bot's usual stop
+
+    def test_your_stop_is_a_stop_market_that_far_under_the_price(self):
+        held = 0.001
+        self.ex.balance = {"BTC": {"total": held + 20.0 / PRICE}}
+        r = executor.manual_buy(self.ex, SNAP, port(usdt=250.0, btc=held, total=300.0), 20.0,
+                                stop_pct=0.15)
+        self.assertTrue(r["success"] and r["protected"], r["error"])
+        stop = next(o for o in self.ex.orders if o["side"] == "sell")
+        self.assertEqual((stop["type"], stop["price"]), ("STOP_LOSS", None))
+        self.assertAlmostEqual(float(stop["params"]["stopPrice"]), PRICE * 0.85, places=2)
+        self.assertAlmostEqual(float(stop["amount"]), held + 20.0 / PRICE, places=5)
+        entry = executor.JOURNAL.get(r["journal_id"])     # recovery re-places the same kind
+        self.assertEqual((entry["stop_price"], entry["stop_type"]), (PRICE * 0.85, "STOP_LOSS"))
+
+    def test_your_stop_falls_back_to_a_wide_stop_limit(self):
+        self.ex.markets[BTC]["info"]["orderTypes"] = ["STOP_LOSS_LIMIT"]
+        self.ex.balance = {"BTC": {"total": 20.0 / PRICE}}
+        r = executor.manual_buy(self.ex, SNAP, port(), 20.0, stop_pct=0.15)
+        self.assertTrue(r["success"], r["error"])
+        stop = next(o for o in self.ex.orders if o["side"] == "sell")
+        self.assertEqual(stop["type"], "STOP_LOSS_LIMIT")
+        self.assertAlmostEqual(float(stop["price"]),
+                               PRICE * 0.85 * (1 - config.SPEC_STOP_LIMIT_GAP), places=0)
+
+    def test_nostop_places_none_and_leaves_an_existing_stop_alone(self):
+        self.ex.open_orders.append({"id": "old", "side": "sell", "type": "STOP_LOSS_LIMIT",
+                                    "amount": 0.001, "remaining": 0.001, "stopPrice": 46000.0,
+                                    "clientOrderId": "cbot-stop-old"})
+        with mock.patch.object(executor.risk_manager, "assess_trade",
+                               return_value=risk(stop=0.0)):        # no ATR level needed
+            r = executor.manual_buy(self.ex, SNAP, port(btc=0.001, total=250.0), 20.0,
+                                    no_stop=True)
+        self.assertTrue(r["success"] and r["protected"], r["error"])
+        self.assertEqual(self.ex.buys, [20.0])
+        self.assertEqual([o for o in self.ex.orders if o["side"] == "sell"], [])
+        self.assertEqual([o["id"] for o in self.ex.open_orders], ["old"])
+        self.assertIsNone(executor.JOURNAL.get(r["journal_id"])["stop_price"])
 
 
 class Flow(unittest.TestCase):
@@ -145,6 +191,8 @@ class Flow(unittest.TestCase):
             mock.patch.object(main.db, "log_event",
                               side_effect=lambda *a, **k: self.events.append(a)),
             mock.patch.object(main.db, "log_trade"),
+            mock.patch.object(main.db, "get_position",
+                              return_value={"qty": 0.0, "cost": 0.0, "avg_entry": 0.0}),
         ):
             p.start()
             self.addCleanup(p.stop)
@@ -170,6 +218,25 @@ class Flow(unittest.TestCase):
         self.assertIn("Bought", self.said[-1])
         self.assertIn("Stop-loss", self.said[-1])
         self.assertEqual(executor.JOURNAL.all(), {})  # booked and protected: nothing owed
+
+    def test_the_prompt_says_which_stop_and_the_real_take_profit(self):
+        for stop_pct, no_stop, says in ((None, False, "the bot's usual stop"),
+                                         (0.15, False, "your stop, a stop-market"),
+                                         (None, True, "No stop-loss on this buy")):
+            with self.approve(False):
+                asyncio.run(main._buy_flow("BTC", 20.0, False, stop_pct, no_stop))
+            self.assertIn(says, self.asked[-1])
+            self.assertIn(f"once it's {config.TAKE_PROFIT_PCT:g}% over its average entry "
+                          f"(≈ ${PRICE * (1 + config.TAKE_PROFIT_PCT / 100):,.2f})", self.asked[-1])
+        self.assertIn("(-15.0%)", self.asked[1])
+
+    def test_nostop_buy_says_so_and_owes_nothing(self):
+        with self.approve(), mock.patch.object(executor.risk_manager, "assess_trade",
+                                               return_value=risk(stop=0.0)):
+            asyncio.run(main._buy_flow("BTC", 20.0, False, None, True))
+        self.assertEqual(self.ex.buys, [20.0])
+        self.assertIn("No stop-loss placed", self.said[-1])
+        self.assertEqual(executor.JOURNAL.all(), {})
 
     def test_rejected_does_nothing(self):
         with self.approve(False):

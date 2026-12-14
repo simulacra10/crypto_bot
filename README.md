@@ -287,6 +287,7 @@ Dashboard repo: [crypto_bot_dashboard](https://github.com/dineshstack/crypto_bot
 | `/risk` | Show every risk setting with its default and allowed range; change or reset one (see [Changing risk limits](#changing-risk-limits)) |
 | `/universe` | The coins the bot may trade, any dropped at startup and why, and which coins the last cycle analysed (anchor, held or top 3) with their momentum scores |
 | `/spec` | Speculative sleeve: status, open (`/spec PEPE 8`), close, suggestions, reset (see [The speculative sleeve](#the-speculative-sleeve)) |
+| `/buy` | Buy a universe coin at the size you choose (see [Buying by hand](#buying-by-hand)) |
 
 ### Advisory
 | Command | Description |
@@ -499,6 +500,19 @@ Values outside a setting's range are refused with the reason. Changes apply stra
 - **Change its limits:** add an `ASSET_CONFIG` entry for it, or use `/risk COIN max_trade` / `max_alloc`.
 - **A coin you remove while it's still held** keeps its stop on the exchange and its take-profit check; the bot just stops buying it.
 - Universe coins can't be spec-traded, and spec coins can't be in the universe: a core sell cancels a coin's open orders, which would remove a spec stop.
+
+### Buying by hand
+
+For the coins the bot trades (the universe), at a size you choose:
+
+```text
+/buy BTC 100                        buy $100 of BTC, with the bot's usual stop
+/buy BTC 50%                        half the portfolio
+/buy BTC 20 stop 15                 your own stop, 15% under the price (a stop-market)
+/buy BTC 20 nostop                  no stop; one already on the coin stays as it is
+```
+
+It shows the spend, the stop and the take-profit, and buys only on your ✅, after re-checking the price (±2%), the caps and that the bot is still trading. The bot's sizing and per-trade maximum don't apply; the exchange minimum, your USDT, the coin's and total crypto's allocation caps and the position limit do. The stop covers your whole position in the coin. It becomes part of the bot's position: the take-profit sells all of it once it's `TAKE_PROFIT_PCT` over its average entry (checked at each analysis), and a later buy by the bot replaces your stop with its usual one. Manual buys aren't counted as the strategy's trades (Kelly, the loss streak and Claude's trade history stay the bot's own).
 
 ### The speculative sleeve
 

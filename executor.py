@@ -11,6 +11,7 @@ Flow:
 Code is the last line of defence — never blindly trust Claude's output.
 """
 import logging
+import dataclasses
 import math
 import threading
 import time
@@ -1150,10 +1151,15 @@ def _sized_amount(action: str, decision: dict, recommended_usd: float,
 
 
 def _core_buy(exchange, symbol: str, amount: float, price: float, risk, portfolio: dict,
-              guard, result: dict, **journal) -> None:
+              guard, result: dict, stop_type: str | None = None,
+              limit_gap: float | None = None, **journal) -> None:
     """Market-buy `amount` USD of `symbol` for the core book, then one bracket
-    over the WHOLE position (what was held + this fill). Fills in `result`."""
+    over the WHOLE position (what was held + this fill). Fills in `result`.
+    stop_type / limit_gap: the stop to place (default: a stop-limit 0.1% under
+    its trigger); journaled, so recovery places the same kind."""
     base = symbol.split("/")[0]
+    stop_kind = {"stop_type": stop_type, "limit_gap": limit_gap} if stop_type else {}
+    journal.update(stop_kind)
     try:
         result["submitted"] = True
         # by quote amount: spends at most `amount` whatever the price does
@@ -1183,9 +1189,9 @@ def _core_buy(exchange, symbol: str, amount: float, price: float, risk, portfoli
                 logger.debug("Balance check for %s stop failed: %s", symbol, exc)
             total_qty = _amount_to_precision(exchange, symbol, cover)
             _note_cover(cid, result, make_cover(total_qty, risk.stop_loss_price,
-                                                whole=True))
+                                                stop_type, limit_gap, whole=True))
             exit_orders = _place_exit_orders(
-                exchange, symbol, total_qty, risk.stop_loss_price,
+                exchange, symbol, total_qty, risk.stop_loss_price, **stop_kind,
             )
             result["stop_order"] = exit_orders.get("stop_loss_order")
             result["tp_order"] = exit_orders.get("take_profit_order")
@@ -1202,28 +1208,49 @@ def _core_buy(exchange, symbol: str, amount: float, price: float, risk, portfoli
 
 
 def manual_buy(exchange, snapshot: dict, portfolio: dict, usd: float,
-               dry_run: bool = False, guard=None) -> dict:
+               dry_run: bool = False, guard=None, stop_pct: float | None = None,
+               no_stop: bool = False) -> dict:
     """
     /buy: market-buy `usd` of the snapshot's coin for the core book — the
     amount YOU chose, so none of the strategy's sizing applies (risk-managed
     size, the per-trade max, the no-edge and R:R refusals). Still enforced:
-    the exchange minimum, the USDT balance, this coin's allocation cap, and
-    a stop-loss: the position (old + new) gets the risk manager's ATR stop
-    and take-profit, like any core buy; a buy with no stop level is refused.
+    the exchange minimum, the USDT balance and this coin's allocation cap.
+
+    The stop, over the WHOLE position (what was held + this fill):
+    - default: the risk manager's ATR stop, as for the bot's own buys (a
+      stop-limit); a buy with no stop level is refused;
+    - stop_pct: YOUR stop, that far under the price — a stop-market where the
+      pair allows it (else a stop-limit with SPEC_STOP_LIMIT_GAP): a wide stop
+      triggers in a fall, and a tight limit can be jumped and never fill;
+    - no_stop: none placed; a stop already resting on the coin stays as it is.
 
     portfolio: {"usdt", "btc" (this coin held), "total_usd"} as for execute().
     dry_run: every check, nothing sent — returns planned_usd / planned_qty.
     """
+    import spec_sleeve   # the stop-type rule /spec uses
+
     symbol = snapshot["symbol"]
     base = symbol.split("/")[0]
     price = snapshot["price"]
     limits = config.asset_limits(symbol)
     risk = risk_manager.assess_trade("buy", 0.5, snapshot, portfolio)
+    stop_type = limit_gap = None
+    if no_stop:
+        stop = 0.0
+    elif stop_pct is not None:
+        stop = price * (1 - stop_pct)
+        stop_type = spec_sleeve.stop_type_for(exchange.markets.get(symbol) or {})
+        if stop_type == "STOP_LOSS_LIMIT":
+            limit_gap = config.SPEC_STOP_LIMIT_GAP
+    else:
+        stop = risk.stop_loss_price
+    risk = dataclasses.replace(risk, stop_loss_price=stop)
     amount = round(usd, 2)
     result = {"action": "buy", "amount_usd": 0.0, "btc_amount": 0.0, "order": None,
               "stop_order": None, "success": False, "error": None, "submitted": False,
               "manual": True, "planned_usd": 0.0, "planned_qty": 0.0,
-              "stop_loss": risk.stop_loss_price, "take_profit": risk.take_profit_price}
+              "stop_loss": stop, "stop_type": stop_type or ("" if no_stop else "STOP_LOSS_LIMIT"),
+              "no_stop": no_stop}
 
     def refuse(why: str) -> dict:
         result["error"] = why
@@ -1243,15 +1270,16 @@ def manual_buy(exchange, snapshot: dict, portfolio: dict, usd: float,
         room = max(0.0, cap * total - held_usd)
         return refuse(f"{base} would be {(held_usd + amount) / total:.0%} of the portfolio "
                       f"(max {cap:.0%}); at most ${room:.2f} more fits")
-    if not risk.stop_loss_price or risk.stop_loss_price <= 0 or risk.stop_loss_price >= price:
+    if not no_stop and not 0 < stop < price:
         return refuse("no stop-loss level could be worked out, and a buy without one "
-                      "isn't placed")
+                      "isn't placed (choose one: stop 15, or nostop)")
 
     qty = _amount_to_precision(exchange, symbol, amount / price)
     if dry_run:
         result.update(planned_usd=amount, planned_qty=qty, success=True)
         return result
-    _core_buy(exchange, symbol, amount, price, risk, portfolio, guard, result, manual=True)
+    _core_buy(exchange, symbol, amount, price, risk, portfolio, guard, result,
+              stop_type=stop_type, limit_gap=limit_gap, manual=True)
     return result
 
 

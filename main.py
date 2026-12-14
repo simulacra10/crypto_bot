@@ -3037,11 +3037,17 @@ async def cmd_spec(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ── /buy: a core buy of the size YOU choose ─────────────────────────────────
 
-def parse_buy(args: list[str]) -> tuple[str, float, bool]:
-    """['BTC', '100'] → ('BTC', 100.0, False); ['BTC', '50%'] → ('BTC', 0.5, True)."""
-    if len(args) != 2:
-        raise ValueError("usage: /buy COIN DOLLARS, or /buy COIN PERCENT% "
-                         "(of the portfolio) — e.g. /buy BTC 100, /buy BTC 50%")
+BUY_USAGE = ("usage: /buy COIN DOLLARS [stop PERCENT | nostop], or PERCENT% of the "
+             "portfolio — e.g. /buy BTC 100, /buy BTC 50%, /buy BTC 20 stop 15")
+
+
+def parse_buy(args: list[str]) -> tuple[str, float, bool, float | None, bool]:
+    """(coin, amount, amount-is-a-share, stop_pct, no_stop):
+    ['BTC', '100'] → ('BTC', 100.0, False, None, False)   the bot's own stop
+    ['BTC', '50%', 'stop', '15'] → ('BTC', 0.5, True, 0.15, False)
+    ['BTC', '20', 'nostop'] → ('BTC', 20.0, False, None, True)"""
+    if len(args) < 2:
+        raise ValueError(BUY_USAGE)
     base = args[0].upper().split("/")[0]
     raw = args[1].replace("$", "").replace(",", "")
     pct = raw.endswith("%")
@@ -3052,13 +3058,28 @@ def parse_buy(args: list[str]) -> tuple[str, float, bool]:
     if pct:
         if not 0 < value <= 100:
             raise ValueError("a percent must be above 0 and at most 100")
-        return base, value / 100.0, True
-    if value <= 0:
+        value /= 100.0
+    elif value <= 0:
         raise ValueError("the amount must be above $0")
-    return base, value, False
+
+    rest = [a.lower() for a in args[2:]]
+    stop_pct, no_stop = None, False
+    if rest == ["nostop"]:
+        no_stop = True
+    elif len(rest) == 2 and rest[0] == "stop":
+        try:
+            stop_pct = float(rest[1].rstrip("%")) / 100.0
+        except ValueError:
+            raise ValueError(f"'{args[3]}' isn't a percent")
+        if not 0 < stop_pct < 1:
+            raise ValueError("the stop must be between 0% and 100% below the price")
+    elif rest:
+        raise ValueError(BUY_USAGE)
+    return base, value, pct, stop_pct, no_stop
 
 
-def _manual_buy_plan(base: str, amount: float, pct: bool) -> dict:
+def _manual_buy_plan(base: str, amount: float, pct: bool,
+                     stop_pct: float | None = None, no_stop: bool = False) -> dict:
     """Everything /buy shows and then executes, from fresh data (blocking).
     Raises ValueError when the buy mustn't happen."""
     symbol = f"{base}/USDT"
@@ -3081,10 +3102,14 @@ def _manual_buy_plan(base: str, amount: float, pct: bool) -> dict:
                          f"(max {max_crypto:.0%}); at most ${room:.2f} more fits")
     held = full["holdings"].get(base, {}).get("amount", 0)
     port = {"usdt": full["usdt"], "btc": held, "total_usd": total}
-    preview = executor.manual_buy(exchange, snap, port, usd, dry_run=True)
+    preview = executor.manual_buy(exchange, snap, port, usd, dry_run=True,
+                                  stop_pct=stop_pct, no_stop=no_stop)
     if not preview["success"]:
         raise ValueError(preview["error"])
+    pos = db.get_position(symbol)
     return {"symbol": symbol, "base": base, "snap": snap, "port": port, "usd": usd,
+            "stop_pct": stop_pct, "no_stop": no_stop, "held": held,
+            "pos_qty": float(pos.get("qty") or 0), "pos_cost": float(pos.get("cost") or 0),
             "total": total, "pct": amount if pct else None, "preview": preview,
             "held_usd": held * snap["price"], "crypto_after": crypto_after,
             "max_crypto": max_crypto}
@@ -3096,20 +3121,37 @@ def describe_manual_buy(plan: dict) -> str:
     share = f" ({plan['pct']:.0%} of the ${plan['total']:,.2f} portfolio)" if plan["pct"] else ""
     after = (plan["held_usd"] + plan["usd"]) / plan["total"] if plan["total"] else 0.0
     limits = config.asset_limits(plan["symbol"])
-    stop, tp = pv["stop_loss"], pv["take_profit"]
+    stop = pv["stop_loss"]
+    if plan["no_stop"]:
+        stop_line = (f"No stop-loss on this buy — if {base} falls, nothing sells it"
+                     + (f" (the stop on the {base} you already hold stays as it is)"
+                        if plan["held"] > 0 else ""))
+    else:
+        kind = ("a stop-market: sells at the market once hit" if pv["stop_type"] == "STOP_LOSS"
+                else "a stop-limit")
+        whose = "your stop" if plan["stop_pct"] else "the bot's usual stop"
+        stop_line = (f"Stop-loss ${stop:,.2f} ({stop / price - 1:+.1%}) — {whose}, {kind}, "
+                     f"on your whole {base} position")
+    # Take-profit is the bot's: each cycle, it sells the WHOLE position once it's
+    # TAKE_PROFIT_PCT over its average entry (no order rests on the exchange)
+    # the tracked position (cost / qty), as db.update_position books this buy
+    qty_after = plan["pos_qty"] + pv["planned_qty"]
+    avg_after = ((plan["pos_cost"] + plan["usd"]) / qty_after
+                 if plan["pos_qty"] > 0 and qty_after > 0 else price)
+    tp = avg_after * (1 + config.TAKE_PROFIT_PCT / 100)
     lines = [
         f"🛒 Manual buy — {base}" + ("  (paper trading)" if config.PAPER else ""),
         f"Spend ${plan['usd']:,.2f}{share}",
         f"≈ {pv['planned_qty']:.8g} {base} @ ${price:,.2f}",
-        f"Stop-loss ${stop:,.2f} ({stop / price - 1:+.1%})"
-        + (f", take-profit ${tp:,.2f} ({tp / price - 1:+.1%})" if tp else "")
-        + f" — on your whole {base} position",
+        stop_line,
+        f"Take-profit: at each analysis the bot sells your whole {base} position once it's "
+        f"{config.TAKE_PROFIT_PCT:g}% over its average entry (≈ ${tp:,.2f})",
         f"After: {base} {after:.0%} of the portfolio (max {limits['max_alloc_pct']:.0%}), "
         f"crypto {plan['crypto_after']:.0%} (max {plan['max_crypto']:.0%})",
         "",
         f"Your size, not the strategy's: the ${limits['max_trade_usd']:.0f}-per-trade limit "
-        f"doesn't apply. From then on the bot manages the position like its own "
-        f"(stop, take-profit, trims).",
+        f"doesn't apply. From then on the bot manages the position like its own: "
+        f"a later buy by the bot replaces the stop with its usual one.",
     ]
     return "\n".join(lines)
 
@@ -3118,13 +3160,14 @@ def describe_manual_buy(plan: dict) -> str:
 _buy_order_lock = asyncio.Lock()
 
 
-async def _buy_flow(base: str, amount: float, pct: bool) -> None:
+async def _buy_flow(base: str, amount: float, pct: bool,
+                    stop_pct: float | None = None, no_stop: bool = False) -> None:
     session = _session_id
     if not bot_active:
         await _say(f"⚠️ Not bought — {STOPPED_REASON}.")
         return
     try:
-        plan = await asyncio.to_thread(_manual_buy_plan, base, amount, pct)
+        plan = await asyncio.to_thread(_manual_buy_plan, base, amount, pct, stop_pct, no_stop)
     except ValueError as exc:
         await _say(f"⚠️ {base} not bought — {exc}")
         return
@@ -3138,7 +3181,8 @@ async def _buy_flow(base: str, amount: float, pct: bool) -> None:
     async with _buy_order_lock:
         approved = plan
         try:   # re-check: price, balances and caps may have moved while you decided
-            plan = await asyncio.to_thread(_manual_buy_plan, base, approved["usd"], False)
+            plan = await asyncio.to_thread(_manual_buy_plan, base, approved["usd"], False,
+                                           stop_pct, no_stop)
         except ValueError as exc:
             await _say(f"⚠️ {base} not bought — {exc}")
             return
@@ -3162,7 +3206,8 @@ async def _buy_flow(base: str, amount: float, pct: bool) -> None:
 
         result = await _dispatch(
             lambda: executor.manual_buy(exchange, plan["snap"], plan["port"], plan["usd"],
-                                        guard=_guard(session)),
+                                        guard=_guard(session), stop_pct=stop_pct,
+                                        no_stop=no_stop),
             book)
         await _check_execution_health(result, symbol)
         if not result["success"]:
@@ -3177,23 +3222,27 @@ async def _buy_flow(base: str, amount: float, pct: bool) -> None:
                        "stop_loss": result.get("stop_loss")})
     msg = (f"🛒 Bought {result['btc_amount']:.8g} {base} for ${result['amount_usd']:,.2f} "
            f"@ ${result.get('fill_price', plan['snap']['price']):,.2f}")
-    msg += (f"\nStop-loss ${result['stop_loss']:,.2f} placed on the whole position"
-            if result.get("stop_protected") else
-            "\n⚠️ The stop-loss was NOT confirmed on the exchange — see the warning above.")
+    if no_stop:
+        msg += "\nNo stop-loss placed (nostop)."
+    elif result.get("stop_protected"):
+        msg += f"\nStop-loss ${result['stop_loss']:,.2f} placed on the whole position"
+    else:
+        msg += "\n⚠️ The stop-loss was NOT confirmed on the exchange — see the warning above."
     await _say(msg)
 
 
 async def cmd_buy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """/buy BTC 100 — buy $100 of BTC; /buy BTC 50% — half the portfolio (asks ✅ first)."""
+    """/buy BTC 100 — buy $100 of BTC; /buy BTC 50% — half the portfolio;
+    add stop 15 (your stop, 15% under) or nostop. Asks ✅ first."""
     if not _auth(update):
         return
     try:
-        base, amount, pct = parse_buy(list(ctx.args or []))
+        base, amount, pct, stop_pct, no_stop = parse_buy(list(ctx.args or []))
     except ValueError as exc:
         await update.effective_message.reply_text(f"⚠️ {exc}")
         return
     await update.effective_message.reply_text(f"🔍 Checking {base}…")
-    _background(_buy_flow(base, amount, pct))
+    _background(_buy_flow(base, amount, pct, stop_pct, no_stop))
 
 
 async def cmd_universe(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
@@ -3245,7 +3294,8 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         "/stop     — pause the bot\n"
         "/status   — portfolio & market snapshot\n"
         "/risk     — view or change your risk limits\n"
-        "/buy BTC 100 — buy $100 of a coin the bot trades (or /buy BTC 50%)\n"
+        "/buy BTC 100 — buy $100 of a coin the bot trades (or /buy BTC 50%); "
+        "add stop 15 for your own stop 15% under, or nostop\n"
         "/universe — coins the bot may trade, and which it analysed last cycle\n"
         "/spec     — speculative sleeve: your own risky trades, own budget\n"
         "/orders   — interrupted orders that keep trading off\n"
