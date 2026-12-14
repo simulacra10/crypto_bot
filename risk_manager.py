@@ -35,6 +35,7 @@ class TradeRisk:
     kelly_fraction: float
     atr_multiplier: float
     position_rationale: str
+    no_edge: bool = False   # True → the live record shows no edge: don't buy
 
 
 # ── Trade History Statistics ─────────────────────────────────────────────────
@@ -306,6 +307,17 @@ def assess_trade(action: str, confidence: float, snapshot: dict,
     # 7. Clamp to config limits
     final_usd = max(config.MIN_TRADE_USD, min(config.MAX_TRADE_USD, sized_usd))
 
+    # 7b. No edge → no buy. Kelly ≤ 0 used to fall back to BASE_TRADE_USD and
+    # then the MIN_TRADE_USD floor, so even a losing record kept placing
+    # minimum-size buys. Count only EVALUATED trades (wins + losses):
+    # stats["total_trades"] also counts unevaluated rows when none have an
+    # outcome yet. Sells are trims of an existing long, so they're not blocked.
+    evaluated = stats.get("wins", 0) + stats.get("losses", 0)
+    no_edge = (action == "buy" and kf <= 0
+               and evaluated >= config.KELLY_NO_EDGE_MIN_TRADES)
+    if no_edge:
+        final_usd = 0.0
+
     # 8. Regime-aware stops
     consec_losses = consecutive_losses if consecutive_losses is not None else _get_consecutive_losses()
     sl_mult, tp_mult = _atr_stop_multipliers(atr_pct, consec_losses)
@@ -335,4 +347,5 @@ def assess_trade(action: str, confidence: float, snapshot: dict,
         kelly_fraction=round(kf, 4),
         atr_multiplier=round(atr_scale, 2),
         position_rationale=" | ".join(rationale_parts),
+        no_edge=no_edge,
     )

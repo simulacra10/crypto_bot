@@ -601,6 +601,12 @@ async def handle_callback(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
       wl_<SYM>_<db_id>_<price>          — add coin to watchlist
     """
     query = update.callback_query
+    if not _auth(update):
+        logger.warning("Ignored button press from unauthorised user %s in chat %s",
+                       getattr(update.effective_user, "id", "?"),
+                       getattr(update.effective_chat, "id", "?"))
+        await query.answer("Not authorised", show_alert=True)
+        return
     await query.answer()
 
     data = query.data or ""
@@ -747,7 +753,13 @@ async def run_cycle():
             await notify(f"📐 Grid cancelled — market no longer sideways \\({cancelled} orders\\)")
 
         # Ask Claude multi-agent pipeline (market + sentiment + ML → decision)
-        decision = claude_analyzer.analyze(snap, port, exchange=exchange)
+        # Blocking (several Claude calls): run off the event loop so Telegram
+        # buttons and commands stay responsive during analysis.
+        decision = await asyncio.to_thread(claude_analyzer.analyze, snap, port, exchange=exchange)
+        if not bot_active:
+            # /stop (or a halt) arrived while analysis ran in its thread
+            logger.info("Cycle aborted after analysis — bot was stopped meanwhile")
+            return
 
         # Timeframe consensus gate — block directional trades when < 2/3 timeframes agree
         tf_direction = snap.get("tf_direction", "mixed")
@@ -805,8 +817,16 @@ async def run_cycle():
         # Claude's advisory trade_usd, so the number you approve matches
         # what fills.
         if not config.TESTNET and decision["action"] in ("buy", "sell"):
-            preview = executor.execute(exchange, decision, snap, port,
-                                       size_scale=_sizing_scale, dry_run=True)
+            preview = await asyncio.to_thread(
+                executor.execute, exchange, decision, snap, port,
+                size_scale=_sizing_scale, dry_run=True)
+            if not preview.get("success"):
+                # The executor would refuse this order (no edge, low USDT,
+                # dust…) — don't ask you to approve something that won't run.
+                logger.info("Trade not sent for approval — executor refused: %s",
+                            preview.get("error"))
+                db.log_trade(preview, decision, snap)
+                return
             confirmed = await request_confirmation(decision, snap, port, preview=preview)
             if not confirmed:
                 logger.info("Trade rejected/expired by user — skipping.")
@@ -819,8 +839,8 @@ async def run_cycle():
 
         # Execute (executor has its own code-level safety checks; the
         # circuit-breaker sizing scale must reach the EXECUTED amount)
-        result = executor.execute(exchange, decision, snap, port,
-                                  size_scale=_sizing_scale)
+        result = await asyncio.to_thread(
+            executor.execute, exchange, decision, snap, port, size_scale=_sizing_scale)
         if result.get("risk_data"):
             decision["risk_data"] = result["risk_data"]
         await _check_execution_health(result, snap.get("symbol", config.SYMBOL))
@@ -920,7 +940,11 @@ async def run_eth_cycle():
             "usdt": full_port["usdt"],
             "btc": eth_holding.get("amount", 0),  # mapped to "btc" key for compatibility
         }
-        decision = claude_analyzer.analyze(snap, eth_port, exchange=exchange)
+        decision = await asyncio.to_thread(claude_analyzer.analyze, snap, eth_port, exchange=exchange)
+        if not bot_active:
+            # /stop (or a halt) arrived while analysis ran in its thread
+            logger.info("ETH Cycle aborted after analysis — bot was stopped meanwhile")
+            return
 
         # Timeframe consensus gate — same rule as the BTC cycle
         tf_direction = snap.get("tf_direction", "mixed")
@@ -977,16 +1001,21 @@ async def run_eth_cycle():
 
         # In LIVE mode, get approval — show the true executed size
         if not config.TESTNET and decision["action"] in ("buy", "sell"):
-            preview = executor.execute(exchange, decision, snap, eth_port,
-                                       size_scale=_sizing_scale, dry_run=True)
+            preview = await asyncio.to_thread(
+                executor.execute, exchange, decision, snap, eth_port,
+                size_scale=_sizing_scale, dry_run=True)
+            if not preview.get("success"):
+                logger.info("ETH trade not sent for approval — executor refused: %s",
+                            preview.get("error"))
+                return
             confirmed = await request_confirmation(decision, snap, eth_port, preview=preview)
             if not confirmed:
                 logger.info("ETH trade rejected/expired by user — skipping.")
                 return
 
         # Execute using the ETH symbol (circuit-breaker scale applies here too)
-        result = executor.execute(exchange, decision, snap, eth_port,
-                                  size_scale=_sizing_scale)
+        result = await asyncio.to_thread(
+            executor.execute, exchange, decision, snap, eth_port, size_scale=_sizing_scale)
         if result.get("risk_data"):
             decision["risk_data"] = result["risk_data"]   # was missing — ETH trades stored no stop/target
         await _check_execution_health(result, eth_sym)
@@ -1243,7 +1272,15 @@ async def notify(text: str):
 
 
 def _auth(update: Update) -> bool:
-    return str(update.effective_chat.id) == config.TELEGRAM_CHAT_ID
+    """
+    Right chat AND right person. Checking only the chat let any member of a
+    group chat approve live trades or /start the bot.
+    """
+    chat, user = update.effective_chat, update.effective_user
+    if chat is None or user is None or str(chat.id) != config.TELEGRAM_CHAT_ID:
+        return False
+    allowed = config.TELEGRAM_ALLOWED_USER_IDS or {config.TELEGRAM_CHAT_ID}
+    return str(user.id) in allowed
 
 
 # ── Telegram command handlers ───────────────────────────────────────────────

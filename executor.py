@@ -264,6 +264,16 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
     }
 
     if action == "buy":
+        # The live record shows no edge (Kelly ≤ 0 over enough evaluated
+        # trades) — refuse before the min-notional bump turns $0 into $5.
+        if risk.no_edge:
+            result["error"] = (
+                f"No edge: Kelly ≤ 0 over the live record — buy skipped "
+                f"({risk.position_rationale})"
+            )
+            logger.info(result["error"])
+            return result
+
         # Bump to the exchange's real minimum notional BEFORE the balance
         # and allocation checks below, so those checks validate the size
         # that will actually be submitted — not the pre-bump one.

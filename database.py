@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from datetime import datetime, timezone
 
 import pymysql
@@ -15,14 +16,19 @@ import config
 
 logger = logging.getLogger(__name__)
 
-_pool: pymysql.Connection | None = None
+# One connection PER THREAD. pymysql connections are not thread-safe, and the
+# bot runs blocking work (Claude analysis, order execution) in worker threads
+# via asyncio.to_thread while Telegram handlers keep querying on the event-loop
+# thread — a single shared connection could interleave two queries and corrupt
+# the protocol state.
+_local = threading.local()
 
 
 def _db() -> pymysql.Connection:
-    """Get or create a MySQL connection (auto-reconnects)."""
-    global _pool
-    if _pool is None or not _pool.open:
-        _pool = pymysql.connect(
+    """Get or create this thread's MySQL connection (auto-reconnects)."""
+    conn = getattr(_local, "conn", None)
+    if conn is None or not conn.open:
+        conn = pymysql.connect(
             host=config.MYSQL_HOST,
             port=config.MYSQL_PORT,
             user=config.MYSQL_USER,
@@ -35,9 +41,10 @@ def _db() -> pymysql.Connection:
             read_timeout=30,
             write_timeout=30,
         )
+        _local.conn = conn
     else:
-        _pool.ping(reconnect=True)
-    return _pool
+        conn.ping(reconnect=True)
+    return conn
 
 
 def _execute(sql: str, params: tuple = (), fetch: str = "none") -> list | dict | int:

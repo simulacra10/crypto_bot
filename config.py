@@ -9,6 +9,12 @@ BINANCE_API_KEY   = os.getenv("BINANCE_API_KEY", "")
 BINANCE_SECRET    = os.getenv("BINANCE_SECRET", "")
 TELEGRAM_TOKEN    = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID  = os.getenv("TELEGRAM_CHAT_ID", "")
+# Who may press approval buttons / run commands. Empty → only the owner of a
+# PRIVATE chat (whose user id equals TELEGRAM_CHAT_ID). Required if
+# TELEGRAM_CHAT_ID is a group, otherwise every group member is refused.
+TELEGRAM_ALLOWED_USER_IDS = {
+    u.strip() for u in os.getenv("TELEGRAM_ALLOWED_USER_IDS", "").split(",") if u.strip()
+}
 
 # MySQL (local on VPS — replaces Supabase)
 MYSQL_HOST     = os.getenv("MYSQL_HOST", "127.0.0.1")
@@ -60,6 +66,10 @@ ASSET_CONFIG = {
 
 # Trading safety limits — code enforces these, Claude just suggests
 BASE_TRADE_USD     = 5.0    # Claude's default suggestion
+# Once at least this many trades have an evaluated outcome, a Kelly fraction
+# of 0 (no measurable edge) means "don't buy" instead of falling back to the
+# base size. Below it the stats are defaults/noise, so the base size is used.
+KELLY_NO_EDGE_MIN_TRADES = 20
 # Binance's real minNotional filter is $5.00 on both BTC/USDT and ETH/USDT
 # (verified against exchange.markets 2026-07-23). MIN_TRADE_USD must clear
 # that with headroom, or risk-managed sizing (Kelly/ATR/confidence, or a
