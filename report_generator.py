@@ -176,7 +176,7 @@ Do not use markdown. Use plain text with section headers in CAPS."""
 
     try:
         resp = claude_deep.call_deep_model(
-            _client, max_tokens=2000,
+            _client, max_tokens=16000,   # Fable always thinks; thinking counts toward it
             messages=[{"role": "user", "content": prompt}],
         )
         if resp.stop_reason == "refusal":

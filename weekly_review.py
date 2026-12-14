@@ -108,7 +108,7 @@ LESSON 2: <lesson sentence>
 LESSON 3: <lesson sentence>"""
 
     response = claude_deep.call_deep_model(
-        _client, max_tokens=1024, thinking=True,
+        _client, max_tokens=16000, thinking=True,   # thinking counts toward it
         messages=[{"role": "user", "content": prompt}],
     )
 

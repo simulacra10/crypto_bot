@@ -408,7 +408,7 @@ Evaluate all dimensions and return the JSON investment report."""
 
     try:
         response = claude_deep.call_deep_model(
-            _client, max_tokens=1024, thinking=True,
+            _client, max_tokens=16000, thinking=True,   # thinking counts toward it
             system=_RESEARCH_SYSTEM,
             messages=[{"role": "user", "content": prompt}],
         )
@@ -424,6 +424,14 @@ Evaluate all dimensions and return the JSON investment report."""
         except json.JSONDecodeError:
             m = re.search(r"\{.*\}", raw, re.DOTALL)
             report = json.loads(m.group()) if m else {}
+
+        # A reply cut off by max_tokens, or with no score, is no report: saving
+        # it fails (investment_score is NOT NULL) and showing it shows nothing
+        if not isinstance(report, dict) or not isinstance(
+                report.get("investment_score"), (int, float)):
+            logger.error("Claude research for %s returned no report (stop_reason=%s)",
+                         detail.get("id"), response.stop_reason)
+            return None
 
         # Attach the raw coin data into the report for database storage
         report["coin_id"]      = detail["id"]
@@ -588,10 +596,18 @@ def research_by_query(query: str) -> dict | None:
 
 # ── Telegram message formatters ────────────────────────────────────────────
 
+def md_escape(text) -> str:
+    """Escape Telegram MarkdownV2's reserved characters in a value."""
+    text = str(text)
+    for ch in r"\_*[]()~`>#+-=|{}.!":
+        text = text.replace(ch, f"\\{ch}")
+    return text
+
+
 def format_scan_summary(reports: list[dict]) -> str:
     """Short multi-coin scan result for Telegram."""
     if not reports:
-        return "No new coins passed the quality filter this scan."
+        return "No new coins passed the quality filter this scan\\."
 
     verdict_emoji = {"buy": "✅", "watch": "👀", "avoid": "❌"}
     lines = ["🔍 *NEW COIN SCAN RESULTS*\n"]
@@ -600,9 +616,10 @@ def format_scan_summary(reports: list[dict]) -> str:
         cap_str = f"${cap/1e6:.1f}M" if cap >= 1e6 else f"${cap/1e3:.0f}K"
         ve = verdict_emoji.get(r.get("verdict", "avoid"), "❓")
         lines.append(
-            f"{i}\\. {ve} *{r['symbol']}* — {r['name']}\n"
-            f"   Score: {r.get('investment_score', 0)}/100  |  Cap: {cap_str}\n"
-            f"   _{r.get('summary', '')[:120]}_"
+            f"{i}\\. {ve} *{md_escape(r['symbol'])}* — {md_escape(r['name'])}\n"
+            f"   Score: {md_escape(r.get('investment_score') or 0)}/100  \\|  "
+            f"Cap: {md_escape(cap_str)}\n"
+            f"   _{md_escape((r.get('summary') or '')[:120])}_"
         )
     lines.append("\nUse /research \\<symbol\\> for full deep\\-dive")
     return "\n".join(lines)
@@ -618,11 +635,7 @@ def format_deep_report(r: dict) -> str:
     vol = r.get("volume_24h") or 0
     vol_str = f"${vol/1e6:.1f}M" if vol >= 1e6 else f"${vol/1e3:.0f}K"
 
-    def esc(t: str) -> str:
-        t = str(t)
-        for ch in r"\_*[]()~`>#+-=|{}.!":
-            t = t.replace(ch, f"\\{ch}")
-        return t
+    esc = md_escape
 
     risks = "\n".join(f"  • {esc(x)}" for x in r.get("risks", []))
     opps  = "\n".join(f"  • {esc(x)}" for x in r.get("opportunities", []))
@@ -634,19 +647,19 @@ def format_deep_report(r: dict) -> str:
         f"📊 *RESEARCH: {esc(r['symbol'])} — {esc(r['name'])}*",
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
         f"",
-        f"🏆 *Investment Score: {r.get('investment_score', 0)}/100*",
+        f"🏆 *Investment Score: {esc(r.get('investment_score') or 0)}/100*",
         f"Verdict: {esc(verdict_str)}",
         f"",
         f"*Score Breakdown:*",
-        f"  Team:       {r.get('team_score', 0)}/20",
-        f"  Technology: {r.get('technology_score', 0)}/20",
-        f"  Market:     {r.get('market_score', 0)}/20",
-        f"  Tokenomics: {r.get('tokenomics_score', 0)}/20",
-        f"  Use Case:   {r.get('usecase_score', 0)}/20",
+        f"  Team:       {esc(r.get('team_score') or 0)}/20",
+        f"  Technology: {esc(r.get('technology_score') or 0)}/20",
+        f"  Market:     {esc(r.get('market_score') or 0)}/20",
+        f"  Tokenomics: {esc(r.get('tokenomics_score') or 0)}/20",
+        f"  Use Case:   {esc(r.get('usecase_score') or 0)}/20",
         f"",
         f"📈 *Market*",
-        f"  Price: ${esc(price_str)}  |  Cap: {esc(cap_str)}",
-        f"  Volume 24h: {esc(vol_str)}  |  7d: {esc(change_7d_str)}%",
+        f"  Price: ${esc(price_str)}  \\|  Cap: {esc(cap_str)}",
+        f"  Volume 24h: {esc(vol_str)}  \\|  7d: {esc(change_7d_str)}%",
         f"",
     ]
     if risks:
@@ -658,7 +671,7 @@ def format_deep_report(r: dict) -> str:
         f"  Position size: ${esc(str(r.get('suggested_usd', 0)))}",
         f"  Hold period:   {esc(str(r.get('hold_months', 0)))} months",
         f"",
-        f"_{esc(r.get('summary', ''))}_",
+        f"_{esc(r.get('summary') or '')}_",
     ]
     if r.get("_db_id"):
         lines.append(

@@ -41,6 +41,7 @@ from telegram import (
     InlineKeyboardMarkup,
     Update,
 )
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -1935,6 +1936,18 @@ def _esc(text: str) -> str:
     return text
 
 
+async def _reply_md(update: Update, text: str, reply_markup=None) -> None:
+    """Reply in MarkdownV2; if Telegram rejects the formatting, reply with the
+    same text unformatted rather than not at all. Long texts are cut to fit."""
+    msg = update.effective_message
+    try:
+        await msg.reply_text(text[:4000], parse_mode="MarkdownV2",
+                             reply_markup=reply_markup)
+    except BadRequest as exc:
+        logger.warning("MarkdownV2 reply rejected (%s) — sending it as plain text", exc)
+        await msg.reply_text(text.replace("\\", "")[:4000], reply_markup=reply_markup)
+
+
 async def notify(text: str):
     if tg_app and config.TELEGRAM_CHAT_ID:
         try:
@@ -2294,9 +2307,8 @@ async def cmd_newcoins(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text(f"Scan error: {e}")
         return
 
-    summary = coin_researcher.format_scan_summary(reports)
-    await update.effective_message.reply_text(summary, parse_mode="MarkdownV2")
     _background(_suggest_from_reports(reports))   # "buy" picks that pass the filters
+    await _reply_md(update, coin_researcher.format_scan_summary(reports))
 
     # Send full report + watchlist button for each 'buy' or 'watch' verdict
     for r in reports:
@@ -2308,15 +2320,7 @@ async def cmd_newcoins(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
                     callback_data=f"wl_{r['symbol']}_{r.get('_db_id', '')}_{r.get('price_usd', 0)}",
                 )
             ]])
-            try:
-                await update.effective_message.reply_text(
-                    full, parse_mode="MarkdownV2", reply_markup=keyboard
-                )
-            except Exception:
-                # Telegram has a 4096-char limit; send without markup on failure
-                await update.effective_message.reply_text(
-                    full[:4000], parse_mode="MarkdownV2"
-                )
+            await _reply_md(update, full, reply_markup=keyboard)
 
 
 async def cmd_research(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
@@ -2365,12 +2369,7 @@ async def cmd_research(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
             )
         ]])
 
-    try:
-        await update.effective_message.reply_text(
-            full, parse_mode="MarkdownV2", reply_markup=keyboard
-        )
-    except Exception:
-        await update.effective_message.reply_text(full[:4000], parse_mode="MarkdownV2")
+    await _reply_md(update, full, reply_markup=keyboard)
 
 
 async def cmd_watchlist(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
