@@ -185,7 +185,7 @@ class BuysSpendAtMostTheAmount(unittest.TestCase):
 class HaltPersistence(unittest.TestCase):
     def test_stop_says_when_the_halt_was_not_saved(self):
         update = mock.MagicMock()
-        update.message.reply_text = mock.AsyncMock()
+        update.effective_message.reply_text = mock.AsyncMock()
 
         async def noop(*a, **k):
             return None
@@ -196,7 +196,7 @@ class HaltPersistence(unittest.TestCase):
              mock.patch.object(main.ws_stream, "stop", noop), \
              mock.patch.multiple(main, bot_active=True, analysis_loop=None, _ws_tasks=[]):
             asyncio.run(main.cmd_stop(update, None))
-        self.assertIn("could NOT be saved", update.message.reply_text.call_args.args[0])
+        self.assertIn("could NOT be saved", update.effective_message.reply_text.call_args.args[0])
 
     def test_boot_does_not_trade_when_the_halt_cannot_be_read(self):
         app = mock.MagicMock()

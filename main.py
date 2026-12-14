@@ -2083,14 +2083,14 @@ async def cmd_start(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
     if bot_active:
-        await update.message.reply_text("Bot is already running.")
+        await update.effective_message.reply_text("Bot is already running.")
         return
 
     # Interrupted orders are settled first; one that can't be keeps trading off
     # (and the halt in place) — /start can't override what the exchange did.
     refusal = await _settle_orders()
     if refusal:
-        await update.message.reply_text(f"⛔ Not started — {refusal}")
+        await update.effective_message.reply_text(f"⛔ Not started — {refusal}")
         return
 
     # /start is the explicit human override that clears any durable halt
@@ -2115,7 +2115,7 @@ async def cmd_start(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         logger.warning("Could not set loss-streak watermark: %s", exc)
 
     text = await _start_trading()
-    await update.message.reply_text(text)
+    await update.effective_message.reply_text(text)
 
 
 async def cmd_stop(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
@@ -2138,7 +2138,7 @@ async def cmd_stop(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         text += ("\n\n⚠️ The stop could NOT be saved to the database: if the bot "
                  "restarts it will start trading again. Check the database, or set "
                  "BOT_AUTO_START=false.")
-    await update.message.reply_text(text)
+    await update.effective_message.reply_text(text)
     logger.info("Bot stopped by user.")
     db.log_event("bot_stop", "Bot stopped by user")
 
@@ -2198,7 +2198,7 @@ async def cmd_status(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         if rt_eth["connected"] and rt_eth["price"] > 0:
             ws_lines.append(f"ETH ${rt_eth['price']:,.0f} ({rt_eth['price_change_5m_pct']:+.2f}% 5m)")
 
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             f"📊 *Status: {bot_state} ({mode})*\n"
             f"BTC: ${snap['price']:,}  |  RSI {snap['rsi']}  |  F&G {snap['fear_greed']}\n"
             f"USDT: ${full['usdt_total']:.2f} (${port['usdt']:.2f} spendable)\n"
@@ -2214,13 +2214,13 @@ async def cmd_status(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown",
         )
     except Exception as e:
-        await update.message.reply_text(f"Error: {e}")
+        await update.effective_message.reply_text(f"Error: {e}")
 
 
 async def cmd_analyze(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
-    await update.message.reply_text("🔍 Running one-off analysis…")
+    await update.effective_message.reply_text("🔍 Running one-off analysis…")
     try:
         await run_cycle()
     except Exception as exc:   # already logged + notified by the cycle
@@ -2232,7 +2232,7 @@ async def cmd_history(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         return
     rows = db.get_recent_trades(5)
     if not rows:
-        await update.message.reply_text("No trades yet.")
+        await update.effective_message.reply_text("No trades yet.")
         return
     lines = ["*Last 5 trades:*"]
     for row in rows:
@@ -2246,7 +2246,7 @@ async def cmd_history(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
             f"@${row.get('price', 0):,.0f}  "
             f"{status}{outcome}"
         )
-    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+    await update.effective_message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
 async def cmd_lessons(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
@@ -2254,33 +2254,33 @@ async def cmd_lessons(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         return
     lessons = db.get_active_lessons(10)
     if not lessons:
-        await update.message.reply_text("No lessons learned yet. Keep trading!")
+        await update.effective_message.reply_text("No lessons learned yet. Keep trading!")
         return
     lines = ["*Active lessons Claude has learned:*"]
     for i, l in enumerate(lessons, 1):
         lines.append(f"{i}. {l}")
-    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+    await update.effective_message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
 async def cmd_review(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
-    await update.message.reply_text("📊 Running deep review with Claude Fable (may take a few minutes)…")
+    await update.effective_message.reply_text("📊 Running deep review with Claude Fable (may take a few minutes)…")
     try:
         summary = weekly_review.run()
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             f"📊 *Weekly Review*\n\n{summary}",
             parse_mode="Markdown",
         )
     except Exception as e:
-        await update.message.reply_text(f"Review error: {e}")
+        await update.effective_message.reply_text(f"Review error: {e}")
 
 
 async def cmd_newcoins(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     """Scan CoinGecko for newly listed + trending coins; score top 3 with Fable."""
     if not _auth(update):
         return
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         "🔍 Scanning new coins\\.\\.\\. this takes 60\\-90 seconds while Claude reads "
         "GitHub stats, market data, and community metrics for each candidate\\.",
         parse_mode="MarkdownV2",
@@ -2291,11 +2291,11 @@ async def cmd_newcoins(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         reports = await loop.run_in_executor(None, coin_researcher.scan_new_coins)
     except Exception as e:
         logger.exception("New coin scan error")
-        await update.message.reply_text(f"Scan error: {e}")
+        await update.effective_message.reply_text(f"Scan error: {e}")
         return
 
     summary = coin_researcher.format_scan_summary(reports)
-    await update.message.reply_text(summary, parse_mode="MarkdownV2")
+    await update.effective_message.reply_text(summary, parse_mode="MarkdownV2")
     _background(_suggest_from_reports(reports))   # "buy" picks that pass the filters
 
     # Send full report + watchlist button for each 'buy' or 'watch' verdict
@@ -2309,12 +2309,12 @@ async def cmd_newcoins(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
                 )
             ]])
             try:
-                await update.message.reply_text(
+                await update.effective_message.reply_text(
                     full, parse_mode="MarkdownV2", reply_markup=keyboard
                 )
             except Exception:
                 # Telegram has a 4096-char limit; send without markup on failure
-                await update.message.reply_text(
+                await update.effective_message.reply_text(
                     full[:4000], parse_mode="MarkdownV2"
                 )
 
@@ -2325,14 +2325,14 @@ async def cmd_research(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         return
     args = (_ctx.args or [])
     if not args:
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             "Usage: /research \\<symbol or name\\>\nExample: /research RNDR",
             parse_mode="MarkdownV2",
         )
         return
 
     query = " ".join(args).strip()
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         f"🔬 Researching *{_esc(query)}* with Claude Fable \\(may take a few minutes\\)\\.\\.\\.",
         parse_mode="MarkdownV2",
     )
@@ -2344,11 +2344,11 @@ async def cmd_research(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         )
     except Exception as e:
         logger.exception("Research error for %s", query)
-        await update.message.reply_text(f"Research error: {e}")
+        await update.effective_message.reply_text(f"Research error: {e}")
         return
 
     if not report:
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             f"❌ Coin '{_esc(query)}' not found on CoinGecko\\. "
             f"Try the full name or CoinGecko ID\\.",
             parse_mode="MarkdownV2",
@@ -2366,11 +2366,11 @@ async def cmd_research(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         ]])
 
     try:
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             full, parse_mode="MarkdownV2", reply_markup=keyboard
         )
     except Exception:
-        await update.message.reply_text(full[:4000], parse_mode="MarkdownV2")
+        await update.effective_message.reply_text(full[:4000], parse_mode="MarkdownV2")
 
 
 async def cmd_watchlist(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
@@ -2379,7 +2379,7 @@ async def cmd_watchlist(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         return
     items = coin_researcher.get_watchlist()
     if not items:
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             "Watchlist is empty\\. Use /newcoins or /research then tap *📌 Add to Watchlist*\\.",
             parse_mode="MarkdownV2",
         )
@@ -2404,7 +2404,7 @@ async def cmd_watchlist(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
                 f"— {_esc(r.get('summary', '')[:60])}"
             )
 
-    await update.message.reply_text("\n".join(lines), parse_mode="MarkdownV2")
+    await update.effective_message.reply_text("\n".join(lines), parse_mode="MarkdownV2")
 
 
 async def cmd_performance(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
@@ -2421,23 +2421,23 @@ async def cmd_performance(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
 
     try:
         report = analytics.format_report(days)
-        await update.message.reply_text(report, parse_mode="Markdown")
+        await update.effective_message.reply_text(report, parse_mode="Markdown")
     except Exception as e:
-        await update.message.reply_text(f"Analytics error: {e}")
+        await update.effective_message.reply_text(f"Analytics error: {e}")
 
 
 async def cmd_screen(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     """Scan top 50 coins and rank by momentum score."""
     if not _auth(update):
         return
-    await update.message.reply_text("📊 Scanning top 50 coins by momentum...")
+    await update.effective_message.reply_text("📊 Scanning top 50 coins by momentum...")
     loop = asyncio.get_event_loop()
     try:
         results = await loop.run_in_executor(None, coin_screener.run_screening, 50)
         msg = coin_screener.format_screening_telegram(results)
-        await update.message.reply_text(msg)
+        await update.effective_message.reply_text(msg)
     except Exception as e:
-        await update.message.reply_text(f"Screening error: {e}")
+        await update.effective_message.reply_text(f"Screening error: {e}")
 
 
 async def cmd_report(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
@@ -2452,7 +2452,7 @@ async def cmd_report(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         except ValueError:
             pass
 
-    await update.message.reply_text(f"📊 Generating {days}-day market report with Claude Fable (may take a few minutes)...")
+    await update.effective_message.reply_text(f"📊 Generating {days}-day market report with Claude Fable (may take a few minutes)...")
     loop = asyncio.get_event_loop()
     try:
         report = await loop.run_in_executor(None, report_generator.generate_report, days, "weekly" if days <= 7 else "monthly")
@@ -2460,14 +2460,14 @@ async def cmd_report(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
             content = report["content"]
             # Split if too long for Telegram
             if len(content) > 4000:
-                await update.message.reply_text(content[:4000])
-                await update.message.reply_text(content[4000:8000])
+                await update.effective_message.reply_text(content[:4000])
+                await update.effective_message.reply_text(content[4000:8000])
             else:
-                await update.message.reply_text(content)
+                await update.effective_message.reply_text(content)
         else:
-            await update.message.reply_text("Report generation failed — check logs.")
+            await update.effective_message.reply_text("Report generation failed — check logs.")
     except Exception as e:
-        await update.message.reply_text(f"Report error: {e}")
+        await update.effective_message.reply_text(f"Report error: {e}")
 
 
 async def cmd_thesis(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
@@ -2476,7 +2476,7 @@ async def cmd_thesis(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         return
     args = _ctx.args or []
     if not args:
-        await update.message.reply_text("Usage: /thesis <symbol> [portfolio_size]\nExample: /thesis SOL 10000")
+        await update.effective_message.reply_text("Usage: /thesis <symbol> [portfolio_size]\nExample: /thesis SOL 10000")
         return
 
     query = args[0].strip()
@@ -2487,15 +2487,15 @@ async def cmd_thesis(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         except ValueError:
             pass
 
-    await update.message.reply_text(f"🔬 Generating investment thesis for *{query.upper()}* (portfolio: ${portfolio_size:,.0f})...\nThis uses Claude Fable and may take a few minutes.", parse_mode="Markdown")
+    await update.effective_message.reply_text(f"🔬 Generating investment thesis for *{query.upper()}* (portfolio: ${portfolio_size:,.0f})...\nThis uses Claude Fable and may take a few minutes.", parse_mode="Markdown")
     loop = asyncio.get_event_loop()
     try:
         result = await loop.run_in_executor(None, thesis_generator.generate_thesis, query, portfolio_size)
         if not result:
-            await update.message.reply_text(f"Coin '{query}' not found on CoinGecko.")
+            await update.effective_message.reply_text(f"Coin '{query}' not found on CoinGecko.")
             return
         if result.get("error"):
-            await update.message.reply_text(f"Thesis error: {result['error']}")
+            await update.effective_message.reply_text(f"Thesis error: {result['error']}")
             return
 
         thesis = result["thesis"]
@@ -2504,13 +2504,13 @@ async def cmd_thesis(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         # Split if too long
         full = header + thesis
         if len(full) > 4000:
-            await update.message.reply_text(full[:4000], parse_mode="Markdown")
+            await update.effective_message.reply_text(full[:4000], parse_mode="Markdown")
             if len(thesis) > 3800:
-                await update.message.reply_text(thesis[3800:7600])
+                await update.effective_message.reply_text(thesis[3800:7600])
         else:
-            await update.message.reply_text(full, parse_mode="Markdown")
+            await update.effective_message.reply_text(full, parse_mode="Markdown")
     except Exception as e:
-        await update.message.reply_text(f"Thesis error: {e}")
+        await update.effective_message.reply_text(f"Thesis error: {e}")
 
 
 # ── Speculative sleeve (/spec) ──────────────────────────────────────────────
@@ -3026,12 +3026,12 @@ async def cmd_spec(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         else:
             base, usd, stop, tp = spec_sleeve.parse_open(args)
-            await update.message.reply_text(f"🔍 Checking {base}…")
+            await update.effective_message.reply_text(f"🔍 Checking {base}…")
             _background(_spec_open_flow(base, usd, stop, tp))
             return
     except ValueError as exc:
         text = f"⚠️ {exc}"
-    await update.message.reply_text(text)
+    await update.effective_message.reply_text(text)
 
 
 async def cmd_universe(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
@@ -3039,7 +3039,7 @@ async def cmd_universe(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
     text = universe.describe() + "\n\n" + coin_selection.describe(_selection)
-    await update.message.reply_text(text)
+    await update.effective_message.reply_text(text)
 
 
 async def cmd_risk(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -3071,13 +3071,13 @@ async def cmd_risk(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except ValueError as exc:
         text = f"⚠️ {exc}"
     # plain text: the table has $, %, () and . that MarkdownV2 would reject
-    await update.message.reply_text(text)
+    await update.effective_message.reply_text(text)
 
 
 async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         "📈 *Trading*\n"
         "/start    — start the trading loop\n"
         "/stop     — pause the bot\n"

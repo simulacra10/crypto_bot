@@ -443,7 +443,7 @@ class CommandDoesNotBlockTheUpdateLoop(StoreCase):
 
         update = SimpleNamespace(effective_chat=SimpleNamespace(id=111),
                                  effective_user=SimpleNamespace(id=111),
-                                 message=SimpleNamespace(reply_text=mock.AsyncMock()))
+                                 effective_message=SimpleNamespace(reply_text=mock.AsyncMock()))
 
         async def scenario():
             await asyncio.wait_for(main.cmd_spec(update, SimpleNamespace(args=["PEPE", "8"])), 1)

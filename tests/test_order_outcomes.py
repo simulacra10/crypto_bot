@@ -413,7 +413,7 @@ class Recovery(Harness):
         class Msg:
             async def reply_text(self, text, **k):
                 replies.append(text)
-        update = mock.Mock(message=Msg())
+        update = mock.Mock(effective_message=Msg())
         with mock.patch.multiple(main, bot_active=False, _auth=lambda u: True), \
              mock.patch.object(main.db, "clear_state") as clear, \
              mock.patch.object(main, "_start_trading") as start:

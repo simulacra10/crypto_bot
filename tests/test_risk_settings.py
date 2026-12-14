@@ -150,13 +150,16 @@ class Enforcement(RiskSettingsCase):
 
 class Command(RiskSettingsCase):
     def _send(self, *args, user=111):
+        # As Telegram sends a command typed into an edited message: no
+        # update.message, only edited_message (what effective_message gives)
         update = SimpleNamespace(effective_chat=SimpleNamespace(id=111),
                                  effective_user=SimpleNamespace(id=user),
-                                 message=SimpleNamespace(reply_text=mock.AsyncMock()))
+                                 message=None,
+                                 effective_message=SimpleNamespace(reply_text=mock.AsyncMock()))
         with mock.patch.multiple(config, TELEGRAM_CHAT_ID="111", TELEGRAM_ALLOWED_USER_IDS=set()), \
              mock.patch.object(main.db, "log_event") as log:
             asyncio.run(main.cmd_risk(update, SimpleNamespace(args=list(args))))
-        reply = update.message.reply_text
+        reply = update.effective_message.reply_text
         return (reply.call_args.args[0] if reply.called else None), log
 
     def test_show(self):
