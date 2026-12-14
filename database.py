@@ -270,9 +270,14 @@ def get_trades_in_period(start: datetime, end: datetime) -> list[dict]:
 
 # ── Portfolio snapshots ───────────────────────────────────────────────────────
 
-def save_snapshot(usdt: float, btc: float, price: float) -> float:
-    """Save portfolio snapshot, return total USD value."""
-    total = usdt + btc * price
+def save_snapshot(usdt: float, btc: float, price: float,
+                  total_usd: float | None = None) -> float:
+    """
+    Save portfolio snapshot, return total USD value. Pass total_usd (the whole
+    portfolio, every asset) — usdt + btc * price alone leaves out ETH and
+    anything else held, and the circuit breakers read this total.
+    """
+    total = total_usd if total_usd is not None else usdt + btc * price
     _execute(
         "INSERT INTO portfolio_snapshots (usdt, btc, price, total_usd) VALUES (%s, %s, %s, %s)",
         (usdt, btc, price, total),

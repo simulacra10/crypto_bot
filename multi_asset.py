@@ -171,34 +171,40 @@ def get_asset_derivatives(futures_symbol: str) -> dict:
 
 
 def get_asset_portfolio(exchange: ccxt.binance, symbol: str) -> dict:
-    """Get portfolio holdings for a specific trading pair."""
+    """Holdings for one trading pair: total base held, spendable quote."""
     bal = exchange.fetch_balance()
     base = symbol.split("/")[0]
     quote = symbol.split("/")[1]
-    base_free = bal.get(base, {}).get("free", 0.0)
-    quote_free = bal.get(quote, {}).get("free", 0.0)
+    base_total, _ = market_data.held(bal, base)
+    _, quote_free = market_data.held(bal, quote)
     return {
         "base": base,
         "quote": quote,
-        "base_amount": round(base_free, 8),
+        "base_amount": round(base_total, 8),
         "quote_amount": round(quote_free, 2),
     }
 
 
 def get_full_portfolio(exchange: ccxt.binance) -> dict:
     """
-    Get complete portfolio state across all assets.
-    Returns USDT balance + all crypto holdings with USD values.
+    Complete portfolio state across all configured assets.
+
+    - usdt:        SPENDABLE USDT (free) — what a buy can use
+    - usdt_total:  all USDT held, incl. any locked in open orders
+    - holdings[b]: amount = TOTAL held (incl. coins locked by our stop-loss),
+                   free = unlocked part, usd_value = amount * price
+    - total_usd:   usdt_total + every holding's usd_value — the portfolio
+                   VALUE the circuit breakers, baseline and caps must use
     """
     bal = exchange.fetch_balance()
-    usdt = bal.get("USDT", {}).get("free", 0.0)
+    usdt_total, usdt = market_data.held(bal, "USDT")
 
     holdings = {}
     total_crypto_usd = 0.0
 
     for symbol in config.SYMBOLS:
         base = symbol.split("/")[0]
-        amount = bal.get(base, {}).get("free", 0.0)
+        amount, free = market_data.held(bal, base)
         if amount > 0:
             try:
                 ticker = exchange.fetch_ticker(symbol)
@@ -210,16 +216,18 @@ def get_full_portfolio(exchange: ccxt.binance) -> dict:
 
             holdings[base] = {
                 "amount": round(amount, 8),
+                "free": round(free, 8),
                 "price": round(price, 2),
                 "usd_value": round(usd_val, 2),
             }
             total_crypto_usd += usd_val
         else:
-            holdings[base] = {"amount": 0, "price": 0, "usd_value": 0}
+            holdings[base] = {"amount": 0, "free": 0, "price": 0, "usd_value": 0}
 
-    total = usdt + total_crypto_usd
+    total = usdt_total + total_crypto_usd
     return {
         "usdt": round(usdt, 2),
+        "usdt_total": round(usdt_total, 2),
         "holdings": holdings,
         "total_crypto_usd": round(total_crypto_usd, 2),
         "total_usd": round(total, 2),

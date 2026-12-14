@@ -18,6 +18,54 @@ import risk_manager
 logger = logging.getLogger(__name__)
 
 
+def _cancel_open_orders(exchange: ccxt.binance, symbol: str) -> list[dict]:
+    """
+    Cancel every open order on `symbol`; return the ones actually cancelled.
+
+    Selling requires this first: our whole-position stop-loss LOCKS the coins
+    it covers, so a market sell with it resting fails for insufficient
+    balance. Keep the returned orders so _restore_orders() can put the stop
+    back if the sell then fails.
+    """
+    cancelled = []
+    try:
+        for o in exchange.fetch_open_orders(symbol):
+            try:
+                exchange.cancel_order(o["id"], symbol)
+                cancelled.append(o)
+            except Exception as exc:
+                logger.debug("Could not cancel order %s: %s", o.get("id"), exc)
+    except Exception as exc:
+        logger.debug("Could not list open orders for %s: %s", symbol, exc)
+    return cancelled
+
+
+def _restore_orders(exchange: ccxt.binance, symbol: str, orders: list[dict]) -> bool:
+    """
+    Re-place orders cancelled by _cancel_open_orders (after a failed sell), so
+    the position isn't left without its stop. Returns True if every order was
+    restored (or there was nothing to restore).
+    """
+    ok = True
+    for o in orders:
+        info = o.get("info") or {}
+        order_type = info.get("type") or str(o.get("type") or "").upper()
+        amount = o.get("remaining") or o.get("amount")
+        trigger = o.get("stopPrice") or o.get("triggerPrice") or info.get("stopPrice")
+        params = {"timeInForce": "GTC"}
+        if trigger:
+            params["stopPrice"] = trigger
+        try:
+            exchange.create_order(symbol=symbol, type=order_type, side=o.get("side"),
+                                  amount=amount, price=o.get("price"), params=params)
+            logger.info("Restored %s %s order (%s %s @ %s)", symbol, order_type,
+                        o.get("side"), amount, trigger or o.get("price"))
+        except Exception as exc:
+            ok = False
+            logger.error("Could not restore %s order %s: %s", symbol, o.get("id"), exc)
+    return ok
+
+
 def _place_exit_orders(exchange: ccxt.binance, symbol: str,
                        qty: float, stop_loss: float) -> dict:
     """
@@ -43,14 +91,7 @@ def _place_exit_orders(exchange: ccxt.binance, symbol: str,
     # Cancel any existing open orders for this symbol so the bracket doesn't
     # accumulate (MAX_NUM_ALGO_ORDERS) — we re-place one covering the whole
     # position below.
-    try:
-        for o in exchange.fetch_open_orders(symbol):
-            try:
-                exchange.cancel_order(o["id"], symbol)
-            except Exception as exc:
-                logger.debug("Could not cancel order %s: %s", o.get("id"), exc)
-    except Exception as exc:
-        logger.debug("Could not list open orders for %s: %s", symbol, exc)
+    _cancel_open_orders(exchange, symbol)
 
     # Protective stop-loss ONLY. We deliberately do NOT place a separate
     # take-profit: on spot, a whole-position stop reserves the entire base
@@ -163,15 +204,9 @@ def take_profit_sell(exchange: ccxt.binance, symbol: str, qty: float,
                            f"minimum ${min_notional:.2f}")  # caller logs it
         return result
 
-    # Cancel the resting stop-loss so it isn't left orphaned after we go flat.
-    try:
-        for o in exchange.fetch_open_orders(symbol):
-            try:
-                exchange.cancel_order(o["id"], symbol)
-            except Exception as exc:
-                logger.debug("TP: could not cancel order %s: %s", o.get("id"), exc)
-    except Exception as exc:
-        logger.debug("TP: could not list open orders for %s: %s", symbol, exc)
+    # Cancel the resting stop-loss: it locks the coins (the sell would fail
+    # for insufficient balance) and would be orphaned once we're flat.
+    cancelled = _cancel_open_orders(exchange, symbol)
 
     try:
         result["submitted"] = True
@@ -188,6 +223,9 @@ def take_profit_sell(exchange: ccxt.binance, symbol: str, qty: float,
     except Exception as e:
         result["error"] = str(e)
         logger.error("Take-profit sell failed: %s", e)
+        # Still holding the coins — put the stop back
+        if cancelled and not _restore_orders(exchange, symbol, cancelled):
+            result["stop_lost"] = True
     return result
 
 
@@ -388,9 +426,18 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
             result.update({"planned_usd": sell_usd, "planned_qty": btc_qty, "success": True})
             return result
 
+        # Our resting stop locks the whole position — release it first or the
+        # sell fails for insufficient balance. Restored below if the sell fails;
+        # on success a new stop for the remainder replaces it.
+        cancelled = _cancel_open_orders(exchange, symbol)
         try:
             result["submitted"] = True
-            order = exchange.create_market_sell_order(symbol, btc_qty)
+            try:
+                order = exchange.create_market_sell_order(symbol, btc_qty)
+            except Exception:
+                if cancelled and not _restore_orders(exchange, symbol, cancelled):
+                    result["stop_lost"] = True
+                raise
             filled_qty = float(order.get("filled") or btc_qty)
             filled_usd = float(order.get("cost") or sell_usd)
             result.update({

@@ -167,14 +167,31 @@ async def _warn_if_unprotected(result: dict, symbol: str):
     exchange can reject it (e.g. PERCENT_PRICE_BY_SIDE, MAX_NUM_ALGO_ORDERS);
     that used to be swallowed as "non-fatal", silently leaving live positions
     unprotected. Surface it instead.
+
+    Also alerts when a sell FAILED after the executor had cancelled the
+    resting stop (it must cancel first: the stop locks the coins) and the
+    stop could not be put back (`stop_lost`).
     """
+    sym = symbol.split("/")[0]
+    if result.get("stop_lost"):
+        logger.warning("%s sell failed and the cancelled stop-loss could not be restored", sym)
+        db.log_event("unprotected_position",
+                     f"{sym} sell failed; cancelled stop-loss not restored",
+                     "warning", {"symbol": symbol, "error": result.get("error")})
+        await notify(
+            f"⚠️ *Position unprotected*\n"
+            f"A {_esc(sym)} sell failed after its stop\\-loss was cancelled, and the "
+            f"stop could *not* be restored\\. Check open orders\\."
+        )
+        return
+    if result.get("take_profit"):
+        return   # a filled take-profit is flat — no stop needed
     if not (result.get("success") and result.get("submitted")):
         return
     if result.get("action") not in ("buy", "sell"):
         return
     if result.get("stop_protected"):
         return
-    sym = symbol.split("/")[0]
     logger.warning("%s %s filled but stop-loss NOT placed on exchange — position unprotected",
                    sym, result.get("action"))
     db.log_event("unprotected_position",
@@ -215,11 +232,15 @@ async def _check_take_profit(exchange, snap: dict) -> bool:
     # Reconcile tracked qty with the REAL balance — an exchange-side stop may
     # have closed the position without the bot observing it, leaving stale
     # cost-basis state. Sell only what's actually held; if it's gone, reset.
+    # TOTAL held, not "free": our own resting stop locks the whole position,
+    # so free is ~0 while it's protected — which made this reset every
+    # protected position to flat instead of selling it. take_profit_sell
+    # cancels that stop before selling, releasing the coins.
     usdt_free = 0.0
     try:
         balance = exchange.fetch_balance()
-        actual = float(balance.get(base, {}).get("free", 0.0))
-        usdt_free = float(balance.get("USDT", {}).get("free", 0.0))
+        actual, _ = md.held(balance, base)
+        _, usdt_free = md.held(balance, "USDT")
     except Exception:
         actual = pos["qty"]
     sell_qty = min(pos["qty"], actual)
@@ -248,6 +269,7 @@ async def _check_take_profit(exchange, snap: dict) -> bool:
 
     result = executor.take_profit_sell(exchange, symbol, sell_qty, pos["avg_entry"], price)
     await _check_execution_health(result, symbol)
+    await _warn_if_unprotected(result, symbol)   # a failed sell may have lost the stop
     if not result["success"]:
         logger.warning("Take-profit sell did not execute: %s", result.get("error"))
         return False
@@ -694,7 +716,10 @@ async def _portfolio_phase() -> dict | None:
     db.log_event("cycle_start", "Analysis cycle started")
     try:
         snap = md.get_market_snapshot(exchange)
-        port = md.get_portfolio(exchange)
+        full_port = multi_asset.get_full_portfolio(exchange)
+        base = config.SYMBOL.split("/")[0]
+        port = {"usdt": full_port["usdt"],
+                "btc": full_port["holdings"].get(base, {}).get("amount", 0)}
 
         # Evaluate previous ML prediction for drift detection
         if _last_ml_prediction and _last_ml_price:
@@ -724,7 +749,11 @@ async def _portfolio_phase() -> dict | None:
             except Exception:
                 pass
 
-        total = db.save_snapshot(port["usdt"], port["btc"], snap["price"])
+        # The circuit breakers read this total: it must be the WHOLE portfolio
+        # (all USDT + every asset, incl. coins locked by our stop-loss).
+        # It used to be free USDT + free BTC only — ETH was never counted.
+        total = db.save_snapshot(full_port["usdt_total"], port["btc"], snap["price"],
+                                 total_usd=full_port["total_usd"])
         logger.info(
             "BTC $%.0f | RSI %.0f | F&G %s | TF=%s(%d/3) | Portfolio $%.2f",
             snap["price"], snap["rsi"], snap["fear_greed"],
@@ -1012,9 +1041,8 @@ async def _send_daily_briefing():
     """Send a plain-English morning briefing via Telegram."""
     try:
         snap = md.get_market_snapshot(exchange)
-        port = md.get_portfolio(exchange)
         price = snap["price"]
-        total = port["usdt"] + port["btc"] * price
+        total = multi_asset.get_full_portfolio(exchange)["total_usd"]
         fg = snap.get("fear_greed", "?")
         fg_lbl = snap.get("fear_greed_lbl", "")
         rsi = snap.get("rsi", "?")
@@ -1252,9 +1280,8 @@ async def _start_trading() -> str:
     global bot_active, analysis_loop, baseline_usd, _ws_tasks
     global _session_peak_usd, _daily_start_usd, _daily_date, _sizing_scale
 
-    port = md.get_portfolio(exchange)
-    snap = md.get_market_snapshot(exchange)
-    baseline_usd = port["usdt"] + port["btc"] * snap["price"]
+    # Same valuation as the cycle's circuit-breaker total (whole portfolio)
+    baseline_usd = multi_asset.get_full_portfolio(exchange)["total_usd"]
 
     # Initialise circuit-breaker baselines for this session
     _session_peak_usd = baseline_usd
@@ -1383,10 +1410,12 @@ async def cmd_status(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
     if not _auth(update):
         return
     try:
-        port    = md.get_portfolio(exchange)
         snap    = md.get_market_snapshot(exchange)
-        btc_val = port["btc"] * snap["price"]
-        total   = port["usdt"] + btc_val
+        full    = multi_asset.get_full_portfolio(exchange)
+        btc_h   = full["holdings"].get("BTC", {})
+        port    = {"usdt": full["usdt"], "btc": btc_h.get("amount", 0)}
+        btc_val = btc_h.get("usd_value", 0)
+        total   = full["total_usd"]
         alloc   = btc_val / total * 100 if total else 0
         bot_state = "🟢 Running" if bot_active else "⛔ Stopped"
         mode    = "TESTNET" if config.TESTNET else "🔴 LIVE"
@@ -1404,9 +1433,13 @@ async def cmd_status(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             f"📊 *Status: {bot_state} ({mode})*\n"
             f"BTC: ${snap['price']:,}  |  RSI {snap['rsi']}  |  F&G {snap['fear_greed']}\n"
-            f"USDT: ${port['usdt']:.2f}\n"
-            f"BTC:  {port['btc']:.6f} (${btc_val:.2f})\n"
-            f"Total: ${total:.2f}  |  BTC alloc {alloc:.0f}%\n"
+            f"USDT: ${full['usdt_total']:.2f} (${port['usdt']:.2f} spendable)\n"
+            + "".join(
+                f"{b}:  {h['amount']:.6f} (${h['usd_value']:.2f})\n"
+                for b, h in full["holdings"].items() if h["amount"] > 0
+            )
+            + f"Total: ${total:.2f}  |  BTC alloc {alloc:.0f}%  |  "
+            f"crypto {full['crypto_alloc_pct']:.0f}%\n"
             f"{' | '.join(ws_lines)}",
             parse_mode="Markdown",
         )

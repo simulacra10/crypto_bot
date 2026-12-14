@@ -32,7 +32,7 @@ def snap(symbol, price):
 
 def full_port(btc_usd=20.0, eth_usd=10.0, usdt=170.0):
     total = usdt + btc_usd + eth_usd
-    return {"usdt": usdt, "total_usd": total,
+    return {"usdt": usdt, "usdt_total": usdt, "total_usd": total,
             "total_crypto_usd": btc_usd + eth_usd,
             "crypto_alloc_pct": (btc_usd + eth_usd) / total * 100,
             "holdings": {"BTC": {"amount": btc_usd / 100_000, "usd_value": btc_usd},
