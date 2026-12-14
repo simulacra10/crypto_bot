@@ -223,9 +223,9 @@ class GridAndApi(unittest.TestCase):
         importlib.reload(config)            # back to the real environment
 
     def test_grid_runs_on_testnet_only(self):
-        self.assertFalse(self.reload(GRID_ENABLED="true", TESTNET="false"))
-        self.assertTrue(self.reload(GRID_ENABLED="true", TESTNET="true"))
-        self.assertFalse(self.reload(GRID_ENABLED="false", TESTNET="true"))
+        self.assertFalse(self.reload(GRID_ENABLED="true", TESTNET="false", EXCHANGE="binance", PAPER="false"))
+        self.assertTrue(self.reload(GRID_ENABLED="true", TESTNET="true", EXCHANGE="binance", PAPER="false"))
+        self.assertFalse(self.reload(GRID_ENABLED="false", TESTNET="true", EXCHANGE="binance", PAPER="false"))
 
     def test_api_unit_binds_to_loopback_by_default(self):
         text = (Path(__file__).resolve().parent.parent / "deploy" / "install.sh").read_text()

@@ -67,7 +67,7 @@ def check(exchange, symbol: str, quote_volume: float | None) -> str | None:
         return "stablecoin / fiat / wrapped / leveraged token"
     market = exchange.markets.get(symbol)
     if not market:
-        return ("not listed on the testnet (it only lists some pairs)" if config.TESTNET
+        return ("not listed on the testnet (it only lists some pairs)" if config.MODE == "testnet"
                 else f"not listed on {config.EXCHANGE_NAME}")
     if not market.get("spot", True) or market.get("active") is False:
         return "listed but not trading"
@@ -77,7 +77,7 @@ def check(exchange, symbol: str, quote_volume: float | None) -> str | None:
     if min_cost > lim["max_trade_usd"]:
         return (f"exchange minimum order ${min_cost:g} is above its max trade "
                 f"${lim['max_trade_usd']:g}")
-    if not config.TESTNET:
+    if config.MODE != "testnet":       # paper uses the real volumes
         qv = float(quote_volume or 0)
         if qv < config.UNIVERSE_MIN_QUOTE_VOLUME_USD:
             return (f"24h volume {_usd(qv)} below "
@@ -98,7 +98,7 @@ def validate(exchange) -> Validation:
     exchange.load_markets()
     symbols = configured()
     volumes: dict[str, float] = {}
-    if not config.TESTNET:
+    if config.MODE != "testnet":
         # only listed pairs: one unlisted coin (TON on Binance.US) fails the
         # whole batch, which used to skip the volume check for every coin
         listed = [s for s in symbols if s in exchange.markets]

@@ -1307,7 +1307,7 @@ def _cycle_summary(decision: dict, snap: dict, base: str, total_usd: float,
     """Telegram summary of one asset's decision (MarkdownV2, values escaped)."""
     e = lambda v: _esc(str(v))
     emoji = {"buy": "🟢", "hold": "⚪", "sell": "🔴"}.get(decision["action"], "⚪")
-    mode = "" if config.TESTNET else " 🔴 LIVE"
+    mode = " 🔴 LIVE" if not config.TESTNET else " 📝 PAPER" if config.PAPER else ""
     price_txt = e(f"${snap['price']:,}")
     conf_txt = e(f"{decision.get('confidence', 0):.0%}")
     lines = [
@@ -1605,10 +1605,11 @@ async def _start_trading() -> str:
 
     logger.info("Bot started. Baseline: $%.2f", baseline_usd)
     db.log_event("bot_start", f"Bot started — baseline ${baseline_usd:.2f}",
-                 data={"mode": "TESTNET" if config.TESTNET else "LIVE",
+                 data={"mode": ("PAPER" if config.PAPER else "TESTNET") if config.TESTNET else "LIVE",
                        "baseline": baseline_usd})
 
-    mode = "TESTNET" if config.TESTNET else "🔴 LIVE — trades need your approval"
+    mode = (("PAPER — simulated account, real prices" if config.PAPER else "TESTNET")
+            if config.TESTNET else "🔴 LIVE — trades need your approval")
     return (
         f"✅ Bot started on {config.EXCHANGE_NAME} ({mode})\n"
         f"Portfolio: ${baseline_usd:.2f}\n"
@@ -1765,7 +1766,7 @@ async def cmd_status(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         total   = full["total_usd"]
         alloc   = btc_val / total * 100 if total else 0
         bot_state = "🟢 Running" if bot_active else "⛔ Stopped"
-        mode    = "TESTNET" if config.TESTNET else "🔴 LIVE"
+        mode    = ("📝 PAPER" if config.PAPER else "TESTNET") if config.TESTNET else "🔴 LIVE"
 
         # Real-time WebSocket data
         rt_btc = ws_stream.get_realtime_state("btcusdt")
@@ -1788,6 +1789,7 @@ async def cmd_status(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
                f"position(s), P&L {full['spec']['pnl']:+.2f}  |  account "
                f"${full['gross_total_usd']:.2f}\n" if full["spec"]["positions"]
                or full["spec"]["realised_pnl"] else "")
+            + (f"{exchange.summary()}\n" if getattr(exchange, "paper", False) else "")
             + f"{' | '.join(ws_lines)}",
             parse_mode="Markdown",
         )
@@ -2644,6 +2646,7 @@ def main():
             "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID",
         )
         if not getattr(config, k, None)
+        and not (config.PAPER and k.startswith("BINANCE_"))   # paper uses no keys
     ]
     if missing:
         logger.error("Missing env vars: %s", missing)
@@ -2660,7 +2663,7 @@ def main():
 
     logger.info(
         "Exchange: %s %s | Symbol: %s | Interval: %dh",
-        config.EXCHANGE_NAME, "TESTNET" if config.TESTNET else "LIVE",
+        config.EXCHANGE_NAME, config.MODE.upper(),
         config.SYMBOL, config.ANALYSIS_INTERVAL_HOURS,
     )
     if not config.TESTNET:

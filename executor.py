@@ -69,7 +69,20 @@ def _market_buy(exchange: ccxt.binance, symbol: str, usd: float, price: float) -
         raise RuntimeError(f"buy of ${cost:.2f} {symbol} did not fill "
                            f"(status {order.get('status')})")
     spent = float(order.get("cost") or filled * price)
-    return filled, spent, order
+    return max(filled - _base_fee(order, symbol), 0.0), spent, order
+
+
+def _base_fee(order: dict, symbol: str) -> float:
+    """Fee taken in the coin bought. Unless fees are paid in BNB, Binance(.US)
+    deducts a buy's fee from the coins received, so the account holds
+    `filled - fee`; a stop sized on the gross `filled` is rejected for
+    insufficient balance, leaving the position unprotected."""
+    if not isinstance(order, dict):
+        return 0.0
+    base = symbol.split("/")[0]
+    fees = order.get("fees") or ([order["fee"]] if order.get("fee") else [])
+    return sum(float(f.get("cost") or 0) for f in fees
+               if isinstance(f, dict) and f.get("currency") == base)
 
 
 def _cancel_open_orders(exchange: ccxt.binance, symbol: str) -> list[dict]:
@@ -561,7 +574,14 @@ def execute(exchange: ccxt.binance, decision: dict, snapshot: dict,
             # Protect the WHOLE resulting position (prior holding + this fill),
             # not just this trade's slice — one bracket covers everything.
             if risk.stop_loss_price > 0:
-                total_qty = _amount_to_precision(exchange, symbol, portfolio["btc"] + filled_qty)
+                cover = portfolio["btc"] + filled_qty
+                try:    # never ask the stop to cover more than is actually held
+                    held = float((exchange.fetch_balance().get(base) or {}).get("total") or 0)
+                    if held > 0:
+                        cover = min(cover, held)
+                except Exception as exc:
+                    logger.debug("Balance check for %s stop failed: %s", symbol, exc)
+                total_qty = _amount_to_precision(exchange, symbol, cover)
                 exit_orders = _place_exit_orders(
                     exchange, symbol, total_qty, risk.stop_loss_price,
                 )

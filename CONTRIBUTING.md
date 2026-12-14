@@ -35,7 +35,7 @@ pip install -r requirements.txt
 cp .env.example .env        # fill in your own keys — never commit real keys
 ```
 
-- Keep `TESTNET=true` while developing. Never test against real funds.
+- Keep `PAPER=true` (the default) while developing: a simulated account on real prices. Never test against real funds.
 - PostgreSQL is required (see the README's PostgreSQL setup). A local instance is fine. To run the database tests against it, set `TEST_DATABASE_URL` to a database they may wipe.
 - The bot is controlled via Telegram; `python3 main.py` starts it, then send `/start`.
 

@@ -19,13 +19,17 @@ def exchange_class():
 
 
 def get_exchange() -> ccxt.binance:
-    """The trading account: config.EXCHANGE with your keys, sandboxed when
-    TESTNET. Refuses a testnet the exchange doesn't have — ccxt would send
-    Binance.US keys to binance.com's testnet."""
+    """The trading account: a simulated one on real prices in paper mode,
+    else config.EXCHANGE with your keys, sandboxed when TESTNET. Refuses a
+    testnet the exchange doesn't have — ccxt would send Binance.US keys to
+    binance.com's testnet."""
+    if config.PAPER:
+        import paper_exchange
+        return paper_exchange.PaperExchange(public_exchange())
     if config.TESTNET and not config.TESTNET_AVAILABLE:
         raise RuntimeError(
-            f"{config.EXCHANGE_NAME} has no testnet. Set TESTNET=false to trade live "
-            f"(every trade asks for your approval).")
+            f"{config.EXCHANGE_NAME} has no testnet. Use PAPER=true for paper trading, "
+            f"or TESTNET=false to trade live (every trade asks for your approval).")
     exchange = exchange_class()({
         "apiKey": config.BINANCE_API_KEY,
         "secret": config.BINANCE_SECRET,

@@ -5,7 +5,8 @@ EXCHANGE=binanceus points every connection at Binance.US: the trading
 account, market data for ML / backtests / outcomes, and the live stream.
 binance.com-only data (futures, liquidations, its whale and flow reads) is
 skipped, not fetched from a blocked server. Binance.US has no testnet, so
-TESTNET=true there refuses to start. A model trained on binance.com gives no
+TESTNET=true there means paper trading (PAPER=false with it refuses to
+start). A model trained on binance.com gives no
 signal until it is retrained on the exchange being traded.
 
 Run on the VPS:
@@ -66,14 +67,14 @@ class Settings(unittest.TestCase):
 
 class Connections(unittest.TestCase):
     def test_binance_us_has_no_testnet(self):
-        with mock.patch.multiple(config, TESTNET=True, **US), \
+        with mock.patch.multiple(config, TESTNET=True, PAPER=False, **US), \
              mock.patch.object(ccxt, "binanceus") as cls:
             with self.assertRaisesRegex(RuntimeError, "no testnet"):
                 md.get_exchange()
         cls.assert_not_called()             # its keys never go to binance.com's testnet
 
     def test_live_binance_us_account(self):
-        with mock.patch.multiple(config, TESTNET=False, BINANCE_API_KEY="k",
+        with mock.patch.multiple(config, TESTNET=False, PAPER=False, BINANCE_API_KEY="k",
                                  BINANCE_SECRET="s", **US):
             ex = md.get_exchange()
         self.assertIsInstance(ex, ccxt.binanceus)
@@ -87,7 +88,7 @@ class Connections(unittest.TestCase):
         self.assertFalse(ex.apiKey)
 
     def test_binance_testnet_still_works(self):
-        with mock.patch.multiple(config, TESTNET=True, EXCHANGE="binance",
+        with mock.patch.multiple(config, TESTNET=True, PAPER=False, EXCHANGE="binance",
                                  TESTNET_AVAILABLE=True):
             ex = md.get_exchange()
         self.assertIn("testnet", ex.urls["api"]["public"])
@@ -150,7 +151,7 @@ class UnlistedCoinDoesNotSkipTheVolumeCheck(unittest.TestCase):
         ex = self.StrictEx({"BTC/USDT": market(1.0), "AVAX/USDT": market(1.0)},
                            {"BTC/USDT": 11e6, "AVAX/USDT": 964.0})
         with mock.patch.multiple(config, UNIVERSE=syms, SYMBOLS=["BTC/USDT"],
-                                 TESTNET=False, UNIVERSE_MIN_QUOTE_VOLUME_USD=500_000, **US), \
+                                 TESTNET=False, MODE="live", UNIVERSE_MIN_QUOTE_VOLUME_USD=500_000, **US), \
              mock.patch.object(universe, "_state", universe.Validation()):
             v = universe.validate(ex)
         self.assertEqual(v.tradable, ["BTC/USDT"])

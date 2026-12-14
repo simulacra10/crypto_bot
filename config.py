@@ -61,10 +61,29 @@ EXCHANGE_NAME = EXCHANGES[EXCHANGE]
 # futures, and binance.com blocks the US — so on Binance.US these show N/A.
 BINANCE_COM_DATA = EXCHANGE == "binance"
 # Binance.US has no testnet (ccxt's sandbox for it is binance.com's, which
-# blocks the US): TESTNET=true with EXCHANGE=binanceus refuses to start.
+# blocks the US): paper trading stands in for it.
 TESTNET_AVAILABLE = EXCHANGE == "binance"
 
-TESTNET = os.getenv("TESTNET", "true").lower() == "true"
+# Trading mode — one of three:
+#   paper    (default) simulated account on real prices (paper_exchange.py);
+#            no keys used
+#   testnet  PAPER=false, TESTNET=true: binance.com's sandbox (EXCHANGE=binance)
+#   live     PAPER=false, TESTNET=false: real money, every trade asks for your
+#            Telegram approval
+# Only PAPER=false turns paper off: unset, empty or anything else is paper.
+_TESTNET_ASKED = os.getenv("TESTNET", "true").lower() == "true"
+PAPER = os.getenv("PAPER", "").strip().lower() != "false"
+# TESTNET = "no real money" (paper or the sandbox): no approval prompts, etc.
+TESTNET = PAPER or _TESTNET_ASKED
+LIVE = not TESTNET
+MODE = "paper" if PAPER else "testnet" if TESTNET else "live"
+MODE_LABEL = {"paper": "PAPER", "testnet": "TESTNET", "live": "🔴 LIVE"}[MODE]
+
+# Paper account (PAPER=true). Fees come out of what you receive, as on
+# Binance.US unless you pay them with BNB; check your own fee tier.
+PAPER_START_USDT   = float(os.getenv("PAPER_START_USDT", "200"))
+PAPER_FEE_PCT      = float(os.getenv("PAPER_FEE_PCT", "0.1"))      # per fill
+PAPER_SLIPPAGE_PCT = float(os.getenv("PAPER_SLIPPAGE_PCT", "0.05"))  # beyond bid/ask
 SYMBOL  = "BTC/USDT"
 
 # Anchors: analysed EVERY cycle, whatever their rank (BTC drives the market
@@ -212,7 +231,7 @@ MAX_GATE_TRADE_USD = 45.0  # absolute ceiling for gate trades
 # Testnet only: its orders are placed without your approval, so GRID_ENABLED
 # is ignored in live mode (logged at startup).
 GRID_REQUESTED = os.getenv("GRID_ENABLED", "false").lower() == "true"
-GRID_ENABLED = GRID_REQUESTED and TESTNET
+GRID_ENABLED = GRID_REQUESTED and TESTNET and not PAPER   # paper doesn't simulate limits
 
 # Circuit breaker thresholds (Phase-1 risk improvements)
 DAILY_LOSS_HALT_PCT   = 0.03  # Pause for the day if portfolio drops 3% intraday

@@ -19,7 +19,7 @@ An **open-source AI cryptocurrency trading bot** built with **Claude AI (Anthrop
 
 **Who is this for?** Developers and quant-curious traders who want a real, end-to-end reference for building an **AI trading system** — LLM agent orchestration, ML signal modelling, exchange execution, risk controls, and a production dashboard, all wired together. Use it to learn, fork it for your own strategy, or [contribute](#-contributing--collaborators-wanted).
 
-> 🧪 **Status:** actively developed. Binance.US has no testnet, and a paper-trading mode is in progress: until it lands, the bot runs only live, with your approval on every trade. This is a research and educational platform — **not** a get-rich-quick bot and not financial advice. See the [honest project status](#-project-status) and [disclaimer](#-disclaimer) before doing anything with real money.
+> 🧪 **Status:** actively developed. It starts in **paper trading**: a simulated account on real Binance.US prices, so you can watch it trade for weeks before any real money is involved. This is a research and educational platform — **not** a get-rich-quick bot and not financial advice. See the [honest project status](#-project-status) and [disclaimer](#-disclaimer) before doing anything with real money.
 
 ---
 
@@ -64,6 +64,7 @@ An **open-source AI cryptocurrency trading bot** built with **Claude AI (Anthrop
 - **Per-Coin Limits** — each coin has its own max trade and max share of the portfolio; at most 4 coins held at once
 - **RL Position Management** — Q-learning agent adjusts position sizing based on market state and PnL
 - **Live Trade Approval** — Every buy/sell (take-profits included) in live mode waits for your Telegram ✅, with ½× / 2× size buttons showing the exact order
+- **Paper Trading** — the default: a simulated account on real Binance.US prices, with fees, slippage, precision, minimums and resting stops that fire on real candles, kept in the database across restarts
 
 ### Your Controls (Telegram)
 - **`/risk`** — change trade size, per-coin and total-crypto caps, and tighten circuit breakers from chat, always inside hard ceilings set in code
@@ -99,7 +100,7 @@ An **open-source AI cryptocurrency trading bot** built with **Claude AI (Anthrop
 
 **Honest and up to date** — because that's what makes this useful to learn from.
 
-- ✅ **Fully functional** end-to-end: analysis → decision → risk-managed execution → dashboard, tested on binance.com's **testnet**. The Binance.US support is new and hasn't traded yet: paper-trading mode comes first.
+- ✅ **Fully functional** end-to-end: analysis → decision → risk-managed execution → dashboard, tested on binance.com's **testnet**. The Binance.US support is new: it runs in paper mode, and hasn't placed a real Binance.US order yet.
 - 🧪 **In the evaluation phase.** The system is being forward-tested to measure whether the strategy has a real, cost-adjusted edge before any real capital is committed.
 - 📊 **What the backtests show so far:** the current strategy behaves like a **defensive, market-neutral scalper** — it sidesteps drawdowns well but does **not** beat simple buy-and-hold in bull markets. Out-of-sample tests survive a placebo/leakage check, but realized returns are small. It is a solid *engineering* platform; the *alpha* is still an open research question.
 - 🎯 **This is exactly where contributors can help** — strategy research, better signals, and honest evaluation are the most valuable open problems here.
@@ -325,7 +326,7 @@ journalctl -u crypto-bot -f     # or: tail -f logs/bot.log
 
 The API server listens on `127.0.0.1:8100` only, since it speaks plain HTTP. Reach it through nginx with HTTPS (set `API_HOST` before running `install.sh` to change this).
 
-Binance.US has no testnet: with `TESTNET=true` (the default) the bot refuses to start, and `TESTNET=false` trades real money, with your approval on every trade. A paper-trading mode is in progress; wait for it before your first run. Once running, the bot creates its tables on startup, starts its trading loop on its own, and sends a start message to Telegram that includes which coins passed the startup check. Send `/status` and `/universe` to see where it stands.
+The bot starts in paper trading (`PAPER=true` in `.env`): a simulated $200 account on real Binance.US prices, so your first runs risk nothing. See [Paper trading](#paper-trading). The bot creates its tables on startup, starts its trading loop on its own, and sends a start message to Telegram that includes which coins passed the startup check. Send `/status` and `/universe` to see where it stands.
 
 ### PostgreSQL
 
@@ -344,7 +345,7 @@ The bot creates its tables from `postgres_schema.sql` on every start. It's idemp
 
 The bot is set up for Binance.US (`EXCHANGE=binanceus`, the default). The original project traded on binance.com, which, like its testnet, refuses connections from the US. Compared with binance.com:
 
-- **No testnet.** With `TESTNET=true` the bot refuses to start. A paper-trading mode is in progress; until then the only mode is live, with every trade asking for your approval.
+- **No testnet.** [Paper trading](#paper-trading), the default, stands in for it: a simulated account on real Binance.US prices.
 - **Fewer coins.** Binance.US trades about 1% of binance.com's volume, so a coin needs $500k of 24h volume to be traded (binance.com: $20M). Today that keeps BTC, ETH, SOL and XRP; `/universe` shows what was dropped and why. The volumes are checked at every start, so coins come back if they pick up.
 - **No futures data.** Funding rates, open interest, long/short ratios and liquidations come from binance.com futures, so the analysis shows them as N/A, as it does binance.com's whale and exchange-flow reads.
 - **The ML model is trained on Binance.US.** A model trained on binance.com gives no signal here: its volume features learned volumes about 100 times higher. On its first cycle the bot retrains on Binance.US history, which takes several minutes.
@@ -352,7 +353,7 @@ The bot is set up for Binance.US (`EXCHANGE=binanceus`, the default). The origin
 - **USDT pairs.** The bot trades USDT pairs, which have the most volume on Binance.US. Convert the USD you deposit to USDT in your spot wallet.
 - **Thin markets.** The flash-crash (2% in 5 minutes) and volume-spike (5×) alerts were tuned on binance.com. They may fire more often on thinner markets, and each one starts an extra analysis.
 
-Outside the US, set `EXCHANGE=binance` to trade on binance.com, with its testnet and the futures data.
+Outside the US, set `EXCHANGE=binance` to trade on binance.com, with the futures data; its testnet is `PAPER=false` with `TESTNET=true`.
 
 ### Moving from MySQL
 The bot used MySQL until December 2026. To bring the history across (trades, lessons, and the saved state: halts, positions, the spec sleeve, `/risk` settings):
@@ -381,7 +382,7 @@ Copy `.env.example` to `.env` (the install script does this) and set:
 | Setting | Required | What it is |
 |---|---|---|
 | `ANTHROPIC_API_KEY` | yes | Claude API key |
-| `BINANCE_API_KEY`, `BINANCE_SECRET` | yes | Your Binance.US API key: spot trading only, withdrawals off, IP-restricted |
+| `BINANCE_API_KEY`, `BINANCE_SECRET` | live only | Your Binance.US API key: spot trading only, withdrawals off, IP-restricted. Paper trading doesn't use them |
 | `EXCHANGE` | | `binanceus` (default, Binance.US) or `binance` (binance.com, outside the US). See [Binance.US](#binanceus) |
 | `TELEGRAM_BOT_TOKEN` | yes | From @BotFather |
 | `TELEGRAM_CHAT_ID` | yes | Your chat id (from @userinfobot). In a private chat, only you can command the bot |
@@ -389,7 +390,10 @@ Copy `.env.example` to `.env` (the install script does this) and set:
 | `PG_PASSWORD` | filled in for you | Database password, generated by `install.sh` for a local database. `PG_HOST`, `PG_PORT`, `PG_USER`, `PG_DATABASE` default to `127.0.0.1`, `5432`, `crypto_bot`, `crypto_bot` |
 | `DATABASE_URL` | instead of `PG_*` | e.g. `postgresql://crypto_bot:pass@127.0.0.1:5432/crypto_bot` |
 | `API_SECRET_KEY` | for the dashboard | `openssl rand -hex 32` |
-| `TESTNET` | | `true` (default) = binance.com's testnet, no real money; on Binance.US, which has none, the bot refuses to start. `false` = live |
+| `PAPER` | | `true` (default) = [paper trading](#paper-trading): simulated account, real prices, your keys unused. Only `PAPER=false` turns it off |
+| `TESTNET` | | Read only with `PAPER=false`: `false` = live; `true` (default) = binance.com's testnet with `EXCHANGE=binance` (Binance.US has none, so the bot refuses to start) |
+| `PAPER_START_USDT` | | Paper account's starting USDT (default `200`) |
+| `PAPER_FEE_PCT`, `PAPER_SLIPPAGE_PCT` | | Paper fills: fee per fill, taken from what you receive (default `0.1`), and slippage beyond the bid/ask (default `0.05`), in % |
 | `DECISION_COST_PCT` | | Fee + slippage per side, in %, taken off each trade's measured result (default `0.15`). Set it from your fee tier |
 | `BOT_AUTO_START` | | `true` (default): the loop starts when the process starts, unless a halt or `/stop` is in force |
 | `GRID_ENABLED` | | `false` (default). Ignored in live mode; leave it off |
@@ -428,7 +432,22 @@ Every 4 hours (or on `/analyze`):
 3. **Each coin, strongest first:** take-profit check → three Claude agents (+ ML for BTC) → timeframe, allocation and position-limit gates → your approval (live) → order with a stop-loss.
 4. **Summary.** A Telegram message per coin with the decision and the reason.
 
-A hold is the most common outcome. On testnet, trades execute without asking.
+A hold is the most common outcome. In paper mode (and on binance.com's testnet), trades execute without asking.
+
+### Paper trading
+
+Paper trading is the default (`PAPER=true`). The whole bot runs as it would live: the analysis, sizing, circuit breakers, coin selection, `/spec` and suggestions. But the account is simulated, on real Binance.US prices, and your API keys are never used. Trades execute without asking, as on a testnet.
+
+The simulated account starts with $200 of USDT (`PAPER_START_USDT`) and is kept in the database, so it survives restarts. It behaves like the real one:
+
+- Buys fill at the live ask, sells at the live bid, plus `PAPER_SLIPPAGE_PCT`.
+- The fee (`PAPER_FEE_PCT`) comes out of what you receive: the coin on a buy, USDT on a sell. That's what Binance.US does unless you pay fees with BNB.
+- The exchange's precision and minimum order value apply, and an order is refused for insufficient balance just as it would be.
+- Stop-losses rest and lock the coins they cover. They fire on real 1-minute candles, including while the bot sleeps between cycles: the candles since the last look are checked.
+
+`/status` shows a line for the paper account: when it started, fills, fees paid and stops resting. Two simplifications: a fill doesn't move the market (the bot's orders are tiny next to the volume), and a stop-limit that triggers fills at its trigger price unless the price gapped below its limit.
+
+To start over, stop the bot and run `venv/bin/python paper_exchange.py reset [USDT]`. That resets only the simulated account; the bot's trade history and positions stay, so for a clean slate use a fresh database as well.
 
 ### Approving trades (live mode)
 
@@ -498,17 +517,17 @@ While stopped or halted, no buy goes through: core trades and spec buys are refu
 
 ## 🔴 Going Live
 
-Binance.US has no testnet, so the first runs will be in paper-trading mode once it lands (see [Rolling out alt coins](#rolling-out-alt-coins)). Then:
+Run in paper mode first (see [Rolling out alt coins](#rolling-out-alt-coins)). Then:
 
 1. Create a Binance.US API key: spot trading only, no withdrawals, restricted to your server's IP
-2. Set `TESTNET=false` in `.env`
+2. Set `PAPER=false` and `TESTNET=false` in `.env`
 3. Deposit USD to Binance.US and convert it to USDT in your spot wallet
 4. Restart: `sudo systemctl restart crypto-bot crypto-bot-api`
 5. Every trade now requires your Telegram ✅ approval before executing (see [Approving trades](#approving-trades-live-mode))
 
 ### Rolling out alt coins
 
-1. **Practice first.** On Binance.US that will be paper-trading mode (in progress); on binance.com, its spot testnet, which lists only some pairs. The start message and `/universe` show which universe coins can be traded. Let it run a few days and check `/status` (per-coin positions) and `/performance` (per-coin record).
+1. **Paper first.** Let paper trading run a few weeks (on binance.com, its spot testnet works too, though it lists only some pairs). The start message and `/universe` show which universe coins can be traded. Check `/status` (per-coin positions) and `/performance` (per-coin record).
 2. **Live with 3–4 coins.** Trim `config.UNIVERSE` to BTC, ETH and one or two alts for the first live weeks. Alts trade $6–8 and hold at most 15% of the portfolio each, and the bot holds at most `MAX_OPEN_POSITIONS` (4) coins at once.
 3. **Review after ~30 alt trades.** When `ALT_REVIEW_TRADES` (30) alt trades have an outcome, the bot sends their per-coin record once. Widen the universe only if the alts are holding their own.
 
@@ -546,6 +565,7 @@ crypto_bot/
 ├── ws_stream.py            # WebSocket real-time data + anomaly detection
 ├── multi_asset.py          # Per-coin snapshots + whole-portfolio valuation
 ├── universe.py             # Tradable allowlist, checked against the exchange at startup
+├── paper_exchange.py       # Paper trading: simulated account on real prices
 ├── coin_selection.py       # Per-cycle coin ranking + position limit
 ├── risk_settings.py        # /risk limits inside hard ceilings
 ├── spec_sleeve.py          # Speculative sleeve: budget, opens, exits
