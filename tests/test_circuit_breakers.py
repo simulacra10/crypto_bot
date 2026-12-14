@@ -249,7 +249,7 @@ class LossStreakWatermark(_BreakerBase):
                 replies.append(text)
 
         class FakeUpdate:
-            message = FakeMessage()
+            effective_message = FakeMessage()
 
         async def fake_start_trading():
             main.bot_active = True

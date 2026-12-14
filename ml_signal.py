@@ -27,6 +27,8 @@ import joblib
 import numpy as np
 import pandas as pd
 import requests
+
+import config
 from ta.momentum import RSIIndicator, StochRSIIndicator
 from ta.trend import SMAIndicator, MACD, EMAIndicator
 from ta.volatility import BollingerBands, AverageTrueRange
@@ -482,6 +484,57 @@ def fetch_onchain_features() -> dict:
 # 7. PURGED WALK-FORWARD VALIDATION
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _mean_abs_shap(values, n_features: int) -> np.ndarray:
+    """Mean |SHAP| per feature, summed over classes, whatever shape shap
+    returns: a list of (samples, features) per class (shap < 0.45), one
+    (samples, features, classes) array (shap >= 0.45), (classes, samples,
+    features), or plain (samples, features)."""
+    if isinstance(values, list):
+        return sum(np.abs(np.asarray(v)).mean(0) for v in values)
+    arr = np.abs(np.asarray(values))
+    if arr.ndim == 2:
+        return arr.mean(0)
+    if arr.ndim == 3 and arr.shape[1] == n_features:      # (samples, features, classes)
+        return arr.mean(axis=0).sum(axis=1)
+    if arr.ndim == 3 and arr.shape[2] == n_features:      # (classes, samples, features)
+        return arr.mean(axis=1).sum(axis=0)
+    raise ValueError(f"unexpected SHAP values shape {arr.shape}")
+
+
+def _borutashap_class():
+    """BorutaShap, made to run on current numpy / scipy / shap. The package
+    is unmaintained (last release 2021) and broke three ways, each of which
+    silently fell back to using every feature:
+      - scipy >= 1.12 removed binom_test       → shim onto binomtest
+      - numpy >= 2.0 removed np.NaN            → alias np.nan
+      - shap >= 0.45 returns multiclass values as one (samples, features,
+        classes) array, which its explain() read as 3 importances
+                                                → explain() overridden
+    """
+    import scipy.stats
+    if not hasattr(scipy.stats, "binom_test"):
+        from scipy.stats import binomtest
+
+        def _binom_test_shim(x, n=None, p=0.5, alternative="two-sided"):
+            return binomtest(int(x), n=int(n), p=p, alternative=alternative).pvalue
+
+        scipy.stats.binom_test = _binom_test_shim
+    if "NaN" not in np.__dict__:
+        np.NaN = np.nan            # BorutaShap pads its history with np.NaN
+
+    import shap
+    from BorutaShap import BorutaShap
+
+    class _BorutaShapCompat(BorutaShap):
+        def explain(self):
+            data = self.find_sample() if self.sample else self.X_boruta
+            explainer = shap.TreeExplainer(self.model, feature_perturbation="tree_path_dependent")
+            values = explainer.shap_values(data, approximate=True)
+            self.shap_values = _mean_abs_shap(values, data.shape[1])
+
+    return _BorutaShapCompat
+
+
 def purged_walk_forward_split(n_samples: int, n_splits: int = 5,
                               purge_gap: int = LOOKAHEAD_HOURS,
                               embargo_pct: float = 0.01):
@@ -576,10 +629,10 @@ def train_model(exchange, cutoff_months: int = 0, regime_method: str = "auto",
 
     logger.info("ML v2: === TRAINING PIPELINE START ===")
 
-    # ── 1. Fetch multi-timeframe data (always from real Binance — testnet has no history) ──
-    logger.info("ML v2: Fetching 5000+ candles across 3 timeframes...")
-    import ccxt
-    data_exchange = ccxt.binance({"enableRateLimit": True, "options": {"defaultType": "spot"}})
+    # ── 1. Fetch multi-timeframe data (always the production exchange — testnet has no history) ──
+    logger.info("ML v2: Fetching 5000+ candles across 3 timeframes from %s...", config.EXCHANGE_NAME)
+    import market_data
+    data_exchange = market_data.public_exchange()
     # 3 years of history: long holdouts previously starved the training set
     # (a 9-month cutoff on 8000 candles left 1,318 samples → junk model)
     df_1h = fetch_ohlcv_paginated(data_exchange, "BTC/USDT", "1h", total_candles=26280)
@@ -654,18 +707,7 @@ def train_model(exchange, cutoff_months: int = 0, regime_method: str = "auto",
     # ── 5. Boruta-SHAP feature selection ──
     selected_features = feature_cols
     try:
-        # scipy >= 1.12 removed binom_test; BorutaShap still imports it.
-        # Shim it onto the maintained binomtest so selection keeps working.
-        import scipy.stats
-        if not hasattr(scipy.stats, "binom_test"):
-            from scipy.stats import binomtest
-
-            def _binom_test_shim(x, n=None, p=0.5, alternative="two-sided"):
-                return binomtest(int(x), n=int(n), p=p, alternative=alternative).pvalue
-
-            scipy.stats.binom_test = _binom_test_shim
-
-        from BorutaShap import BorutaShap
+        BorutaShap = _borutashap_class()
         logger.info("ML v2: Running Boruta-SHAP feature selection...")
         selector = BorutaShap(
             model=xgb.XGBClassifier(
@@ -925,6 +967,7 @@ def train_model(exchange, cutoff_months: int = 0, regime_method: str = "auto",
         "threshold_details": thresholds,
         "cutoff_months": cutoff_months,
         "regime_method": regime_method,
+        "exchange": config.EXCHANGE,     # its volume features fit this exchange only
     }
     joblib.dump(meta, meta_path)
 
@@ -959,10 +1002,8 @@ def _market_data_exchange():
     """
     global _DATA_EXCHANGE
     if _DATA_EXCHANGE is None:
-        import ccxt
-        _DATA_EXCHANGE = ccxt.binance(
-            {"enableRateLimit": True, "options": {"defaultType": "spot"}}
-        )
+        import market_data
+        _DATA_EXCHANGE = market_data.public_exchange()
     return _DATA_EXCHANGE
 
 
@@ -978,6 +1019,12 @@ def _load_model(model_path=None, meta_path=None):
     except Exception as exc:
         logger.error("ML v2: Load failed: %s", exc)
         return None, None
+
+
+def trained_on(meta: dict) -> str:
+    """Exchange a model was trained on (models from before this was
+    recorded came from binance.com)."""
+    return (meta or {}).get("exchange", "binance")
 
 
 def has_model_for(symbol: str | None) -> bool:
@@ -1004,6 +1051,12 @@ def predict(exchange, symbol: str = MODEL_SYMBOL) -> dict:
 
     ensemble, meta = _load_model()
     if ensemble is None:
+        return result
+    if trained_on(meta) != config.EXCHANGE:
+        # binance.com volume runs ~100x Binance.US's: its features would be
+        # off-distribution. No signal until should_retrain() retrains it here.
+        logger.info("ML: model trained on %s, trading on %s — no ML signal until retrained",
+                    trained_on(meta), config.EXCHANGE)
         return result
 
     try:
@@ -1227,6 +1280,10 @@ def should_retrain() -> bool:
         return True
     _, meta = _load_model()
     if not meta or "trained_at" not in meta:
+        return True
+    if trained_on(meta) != config.EXCHANGE:
+        logger.info("ML v2: model is from %s, trading on %s — retraining",
+                    trained_on(meta), config.EXCHANGE)
         return True
 
     # Check concept drift — emergency retrain

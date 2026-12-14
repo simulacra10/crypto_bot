@@ -49,8 +49,52 @@ COINGECKO_API_KEY = os.getenv("COINGECKO_API_KEY", "")
 # LunarCrush — social sentiment intelligence (lunarcrush.com/developers)
 LUNARCRUSH_API_KEY = os.getenv("LUNARCRUSH_API_KEY", "")
 
-# Exchange
-TESTNET = os.getenv("TESTNET", "true").lower() == "true"
+# Exchange — built for "binanceus" (Binance.US). "binance" (binance.com)
+# still works where binance.com serves you; it and its testnet refuse the US.
+EXCHANGES = {"binance": "Binance", "binanceus": "Binance.US"}
+EXCHANGE = os.getenv("EXCHANGE", "binanceus").strip().lower()
+if EXCHANGE not in EXCHANGES:
+    raise ValueError(f"EXCHANGE={EXCHANGE!r} — use one of: {', '.join(EXCHANGES)}")
+EXCHANGE_NAME = EXCHANGES[EXCHANGE]
+# binance.com-only data: futures (funding, open interest, long/short,
+# liquidations) and the market-wide whale / flow reads. Binance.US has no
+# futures, and binance.com blocks the US — so on Binance.US these show N/A.
+BINANCE_COM_DATA = EXCHANGE == "binance"
+# Binance.US has no testnet (ccxt's sandbox for it is binance.com's, which
+# blocks the US): paper trading stands in for it.
+TESTNET_AVAILABLE = EXCHANGE == "binance"
+
+# Trading mode — one of three:
+#   paper    (default) simulated account on real prices (paper_exchange.py);
+#            no keys used
+#   testnet  PAPER=false, TESTNET=true: binance.com's sandbox (EXCHANGE=binance)
+#   live     PAPER=false, TESTNET=false: real money, every trade asks for your
+#            Telegram approval
+# PAPER and TESTNET accept only true / false (unset: PAPER=true,
+# TESTNET=true). Anything else refuses to start — a typo must never pick
+# live trading.
+def _flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if raw == "":
+        return default
+    if raw not in ("true", "false"):
+        raise ValueError(f"{name}={os.getenv(name)!r} — use true or false")
+    return raw == "true"
+
+
+_TESTNET_ASKED = _flag("TESTNET", True)
+PAPER = _flag("PAPER", True)
+# TESTNET = "no real money" (paper or the sandbox): no approval prompts, etc.
+TESTNET = PAPER or _TESTNET_ASKED
+LIVE = not TESTNET
+MODE = "paper" if PAPER else "testnet" if TESTNET else "live"
+MODE_LABEL = {"paper": "PAPER", "testnet": "TESTNET", "live": "🔴 LIVE"}[MODE]
+
+# Paper account (PAPER=true). Fees come out of what you receive, as on
+# Binance.US unless you pay them with BNB; check your own fee tier.
+PAPER_START_USDT   = float(os.getenv("PAPER_START_USDT", "200"))
+PAPER_FEE_PCT      = float(os.getenv("PAPER_FEE_PCT", "0.1"))      # per fill
+PAPER_SLIPPAGE_PCT = float(os.getenv("PAPER_SLIPPAGE_PCT", "0.05"))  # beyond bid/ask
 SYMBOL  = "BTC/USDT"
 
 # Anchors: analysed EVERY cycle, whatever their rank (BTC drives the market
@@ -68,7 +112,11 @@ UNIVERSE = [
     "BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "BNB/USDT",
     "DOGE/USDT", "ADA/USDT", "AVAX/USDT", "LINK/USDT", "TON/USDT",
 ]
-UNIVERSE_MIN_QUOTE_VOLUME_USD = 20_000_000   # Binance 24h volume; skipped on testnet
+# 24h volume a coin needs on the exchange; skipped on testnet. Binance.US
+# trades ~1% of binance.com's volume: $100k keeps BTC, ETH, SOL, XRP, ADA and
+# DOGE (2026-12-14). Alt trades are $6–8, a sliver of $100k a day; the cost of
+# thinner books is gaps — a stop-limit can fill well under its trigger.
+UNIVERSE_MIN_QUOTE_VOLUME_USD = {"binance": 20_000_000, "binanceus": 100_000}[EXCHANGE]
 
 # Per-cycle selection (coin_selection.py): each cycle analyses the anchors
 # (SYMBOLS), every open position, and the top CYCLE_TOP_N universe coins by
@@ -196,7 +244,7 @@ MAX_GATE_TRADE_USD = 45.0  # absolute ceiling for gate trades
 # Testnet only: its orders are placed without your approval, so GRID_ENABLED
 # is ignored in live mode (logged at startup).
 GRID_REQUESTED = os.getenv("GRID_ENABLED", "false").lower() == "true"
-GRID_ENABLED = GRID_REQUESTED and TESTNET
+GRID_ENABLED = GRID_REQUESTED and TESTNET and not PAPER   # paper doesn't simulate limits
 
 # Circuit breaker thresholds (Phase-1 risk improvements)
 DAILY_LOSS_HALT_PCT   = 0.03  # Pause for the day if portfolio drops 3% intraday
@@ -216,21 +264,40 @@ RISK_CEILINGS = {
     "max_crypto_pct":     0.90,   # total crypto allocation
     "coin_max_alloc_pct": 0.60,   # any one coin's share of the portfolio
     "spec_budget_pct":    0.25,   # spec sleeve, as a share of the core portfolio
+    "fear_budget_pct":    0.50,   # fear sleeve, as a share of the core portfolio
+    "fear_daily_usd":     30.0,   # fear sleeve, bought per day
 }
+
+# ── Fear sleeve (/fear, fear_sleeve.py) ───────────────────────────────────
+# Contrarian accumulation, by rule (no Claude): while the Crypto Fear & Greed
+# index is under FEAR_BUY_BELOW, buy fear_daily of FEAR_SYMBOL once a UTC day
+# until the sleeve's budget is spent. No stop and no take-profit — it sells
+# only when you say (/fear sell). Its coins are kept out of the core book, so
+# the bot's stops, take-profit and trims never touch them. Off until you set
+# a budget: /risk fear_budget $60   or   /risk fear_budget 30%
+# History (alternative.me F&G vs BTC, 2018-02 → 2026-12): buying under 20 got
+# a better average price than buying every day in each era, but was more
+# often down than up 3–6 months later (median −6% at 180 days), and every
+# exit tried — +1.5%, +30%, F&G back over 60 or 75 — gave most of the gain back.
+FEAR_SYMBOL    = "BTC/USDT"
+FEAR_BUY_BELOW = 20      # F&G 0–100; alternative.me calls under 25 "extreme fear"
+FEAR_DAILY_USD = 5.0     # default for /risk fear_daily
 
 # ── Speculative sleeve (/spec, spec_sleeve.py) ────────────────────────────
 # A ring-fenced budget for trades YOU choose (risky / unlisted coins). Off
 # until you set one: /risk spec_budget $20   or   /risk spec_budget 10%
 SPEC_DEFAULT_STOP_PCT     = 0.25        # exit when /spec names none ("nostop" to skip)
 SPEC_STOP_LIMIT_GAP       = 0.03        # STOP_LOSS_LIMIT fallback: limit 3% under trigger
-SPEC_MIN_QUOTE_VOLUME_USD = 1_000_000   # thinner 24h volume → warning in the prompt
+SPEC_MIN_QUOTE_VOLUME_USD = {"binance": 1_000_000,   # thinner 24h volume →
+                             "binanceus": 100_000}[EXCHANGE]  # warning in the prompt
 # Bot-suggested spec trades (spec_suggest.py) — never executed without you.
 SPEC_SUGGEST_MAX_PER_DAY      = 2       # suggestions sent per calendar day
 SPEC_SUGGEST_COOLDOWN_DAYS    = 7       # after you dismiss a coin
 SPEC_SUGGEST_MIN_SCORE        = 70      # Claude research score (verdict must be "buy")
-SPEC_SUGGEST_MIN_VOLUME_USD   = 1_000_000   # Binance 24h volume — HARD filter here
-SPEC_SUGGEST_MIN_AGE_DAYS     = 14      # days of trading history on Binance
-SPEC_SUGGEST_PRICE_MATCH_PCT  = 0.05    # CoinGecko vs Binance price (ticker collisions)
+SPEC_SUGGEST_MIN_VOLUME_USD   = {"binance": 1_000_000,   # exchange 24h volume —
+                                 "binanceus": 250_000}[EXCHANGE]  # HARD filter here
+SPEC_SUGGEST_MIN_AGE_DAYS     = 14      # days of trading history on the exchange
+SPEC_SUGGEST_PRICE_MATCH_PCT  = 0.05    # CoinGecko vs exchange price (ticker collisions)
 SPEC_SUGGEST_BUDGET_SHARE     = 0.40    # proposed size: this share of the budget…
 SPEC_SUGGEST_TP_PCT           = 0.50    # …with this take-profit (stop: SPEC_DEFAULT_STOP_PCT)
 SPEC_SUGGEST_TTL_HOURS        = 12      # buttons stay live this long
@@ -247,6 +314,14 @@ SPEC_EXCLUDED_BASES = {
 
 # Bot behaviour
 ANALYSIS_INTERVAL_HOURS = 4   # Run Claude analysis every 4 hours
+# Flash-crash alerts (ws_stream): a drop of 2% in 5 minutes must hold this
+# long to count — on thin Binance.US books one trade can print 2% lower and
+# recover in seconds. Each alert wakes a full extra analysis cycle (≈3
+# Claude calls per coin), so at most one per EMERGENCY_MIN_GAP_MIN.
+# Measured on 30 days of Binance.US candles (BTC/ETH/SOL/XRP, Dec 2026):
+# 36 wakes a month before, 12 with both.
+FLASH_CRASH_CONFIRM_SEC = 60
+EMERGENCY_MIN_GAP_MIN   = 60
 
 # Outcome evaluation — how long after a decision we mark it to market to
 # judge it. 4h was too short: in a range-bound market almost nothing moved
@@ -259,7 +334,8 @@ OUTCOME_HORIZON_HOURS = 12
 # One-way execution cost (fee + slippage) subtracted from each trade's
 # decision P&L so win rate / expectancy / Kelly are NET of costs, not gross.
 # Matches the backtester's per-side assumption (0.1% fee + 0.05% slippage).
-DECISION_COST_PCT = 0.15
+# Set it from your own fee tier: Binance.US fees can be higher than 0.1%.
+DECISION_COST_PCT = float(os.getenv("DECISION_COST_PCT", "0.15"))
 
 # Correct/wrong/neutral LABEL threshold, volatility-relative.
 # A fixed ±2% is regime-blind: in a flat, mean-reverting market almost no

@@ -130,6 +130,8 @@ def get_asset_derivatives(futures_symbol: str) -> dict:
         "long_pct": None,
         "short_pct": None,
     }
+    if not config.BINANCE_COM_DATA:
+        return result       # Binance.US: no futures market — N/A
 
     try:
         r = requests.get(

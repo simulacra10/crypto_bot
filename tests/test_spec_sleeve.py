@@ -73,11 +73,11 @@ class FakeEx:
 
     def create_market_buy_order_with_cost(self, symbol, cost, params=None):
         qty = cost / self.price
-        return {"filled": qty, "cost": cost}
+        return {"status": "closed", "filled": qty, "cost": cost}
 
-    def create_market_sell_order(self, symbol, qty):
+    def create_market_sell_order(self, symbol, qty, params=None):
         self.sells.append(qty)
-        return {"filled": qty, "cost": qty * self.price}
+        return {"status": "closed", "filled": qty, "cost": qty * self.price}
 
     def fetch_open_orders(self, symbol):
         return list(self.open_orders)
@@ -88,9 +88,11 @@ class FakeEx:
     def create_order(self, symbol, type, side, amount, price=None, params=None):
         self.orders.append({"type": type, "side": side, "amount": amount, "price": price,
                             "params": params})
-        self.open_orders.append({"id": f"o{len(self.orders)}",
+        self.open_orders.append({"id": f"o{len(self.orders)}", "side": side, "type": type,
+                                 "amount": float(amount), "remaining": float(amount),
+                                 "price": price, "stopPrice": (params or {}).get("stopPrice"),
                                  "clientOrderId": (params or {}).get("newClientOrderId")})
-        return {"id": f"o{len(self.orders)}"}
+        return {"id": f"o{len(self.orders)}", "status": "open", "type": type, "side": "sell", "amount": float(amount), "remaining": float(amount), "price": price, "stopPrice": (params or {}).get("stopPrice")}
 
 
 class ParseOpen(unittest.TestCase):
@@ -321,6 +323,54 @@ class Flows(StoreCase):
         buy.assert_not_called()
         self.assertIn("not bought", self.said[-1])
 
+    # ── re-audit (2026-12-14) ──
+
+    def test_a_stop_during_the_recheck_cancels_the_buy(self):
+        """The halt was checked, then the fresh price/balance check awaited:
+        a /stop in that window still bought."""
+        real = main.spec_sleeve.check_open
+        calls = []
+
+        def check_then_stop(*a, **k):
+            calls.append(1)
+            if len(calls) == 2:              # the post-approval re-check
+                main.bot_active = False
+            return real(*a, **k)
+        with self.approve(True), \
+             mock.patch.object(main.spec_sleeve, "check_open", check_then_stop), \
+             mock.patch.object(executor, "spec_buy") as buy:
+            asyncio.run(main._spec_open_flow("PEPE", 8.0, 0.25, None))
+        buy.assert_not_called()
+        self.assertIn("not bought", self.said[-1])
+
+    def test_an_approval_from_before_a_stop_and_start_is_void(self):
+        async def ask_across_restart(text, usd, timeout=300):
+            main._session_id += 1            # /stop, then /start: running again
+            return True
+        with mock.patch.object(main, "_ask_approval", ask_across_restart), \
+             mock.patch.object(main, "_session_id", 7), \
+             mock.patch.object(executor, "spec_buy") as buy:
+            asyncio.run(main._spec_open_flow("PEPE", 8.0, 0.25, None))
+        buy.assert_not_called()
+
+    def test_closing_rechecks_price_after_you_approve(self):
+        ss.record_open(PEPE, 2_000_000, 20.0, 0.25, None)
+        pos = ss.load()["positions"][PEPE]
+        asked = self.ex.price
+        self.ex.price = asked * 0.95                 # 5% lower by the time you press
+        asyncio.run(main._spec_sell(PEPE, pos, 2_000_000, asked, "closed by you", approved=True))
+        self.assertIn(PEPE, ss.load()["positions"])  # not sold
+        self.assertIn("price moved", self.said[-1])
+
+    def test_closing_refuses_if_the_position_changed(self):
+        ss.record_open(PEPE, 2_000_000, 20.0, 0.25, None)
+        pos = dict(ss.load()["positions"][PEPE])
+        ss.record_open(PEPE, 1_000_000, 10.0, 0.25, None)   # added to meanwhile
+        asyncio.run(main._spec_sell(PEPE, pos, 2_000_000, self.ex.price, "closed by you",
+                                    approved=True))
+        self.assertEqual(ss.load()["positions"][PEPE]["qty"], 3_000_000)
+        self.assertIn("position changed", self.said[-1])
+
     def test_two_approvals_cannot_spend_the_same_room(self):
         async def both():           # $20 budget: room for one $12 buy, not two
             await asyncio.gather(main._spec_open_flow("PEPE", 12.0, 0.25, None),
@@ -344,8 +394,9 @@ class Flows(StoreCase):
                                 "amount": 2_000_000, "remaining": 2_000_000,
                                 "stopPrice": 0.0000075, "price": 0.0000072,
                                 "info": {"type": "STOP_LOSS_LIMIT"}}]
-        self.ex.create_market_sell_order = lambda sym, qty: {
-            "filled": qty / 2, "cost": qty / 2 * self.ex.price}
+        self.ex.create_market_sell_order = lambda sym, qty, params=None: {
+            "status": "closed", "filled": qty / 2, "cost": qty / 2 * self.ex.price}
+        self.ex.balance = {**self.ex.balance, "PEPE": {"total": 1_000_000, "free": 1_000_000}}
         pos = ss.load()["positions"][PEPE]
         asyncio.run(main._spec_sell(PEPE, pos, 2_000_000, self.ex.price, "test"))
         left = ss.load()["positions"][PEPE]
@@ -392,7 +443,7 @@ class CommandDoesNotBlockTheUpdateLoop(StoreCase):
 
         update = SimpleNamespace(effective_chat=SimpleNamespace(id=111),
                                  effective_user=SimpleNamespace(id=111),
-                                 message=SimpleNamespace(reply_text=mock.AsyncMock()))
+                                 effective_message=SimpleNamespace(reply_text=mock.AsyncMock()))
 
         async def scenario():
             await asyncio.wait_for(main.cmd_spec(update, SimpleNamespace(args=["PEPE", "8"])), 1)

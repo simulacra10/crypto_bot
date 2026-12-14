@@ -44,7 +44,7 @@ def call_deep_model(client, *, max_tokens: int, messages: list,
         kwargs["thinking"] = {"type": "adaptive"}
 
     try:
-        return client.beta.messages.create(
+        response = client.beta.messages.create(
             model=config.CLAUDE_DEEP_MODEL,
             betas=["server-side-fallback-2026-06-01"],
             fallbacks=[{"model": config.CLAUDE_DEEP_FALLBACK}],
@@ -55,4 +55,8 @@ def call_deep_model(client, *, max_tokens: int, messages: list,
             "%s unavailable (%s) — retrying directly on %s",
             config.CLAUDE_DEEP_MODEL, exc, config.CLAUDE_DEEP_FALLBACK,
         )
-        return client.messages.create(model=config.CLAUDE_DEEP_FALLBACK, **kwargs)
+        response = client.messages.create(model=config.CLAUDE_DEEP_FALLBACK, **kwargs)
+    if getattr(response, "stop_reason", None) == "max_tokens":
+        # Thinking counts toward max_tokens: a cut-off reply may have no text at all
+        logger.warning("%s reply cut off at max_tokens=%d", response.model, max_tokens)
+    return response

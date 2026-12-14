@@ -134,12 +134,13 @@ def room(budget: float, state: dict) -> float:
     return max(0.0, budget - open_cost(state) + min(0.0, state.get("realised_pnl", 0.0)))
 
 
-def core_view(full: dict, state: dict) -> dict:
+def core_view(full: dict, state: dict, sleeve: str = "spec") -> dict:
     """
     The portfolio as the CORE strategy and its circuit breakers should see
-    it: spec holdings removed (only the ledger qty — any coins of that kind
-    you hold outside the sleeve stay core), and spec P&L taken out of the
-    total. Adds full["spec"] with the sleeve's own numbers.
+    it: a sleeve's holdings removed (only the ledger qty — any coins of that
+    kind you hold outside the sleeve stay core), and its P&L taken out of
+    the total. Adds full[sleeve] with the sleeve's own numbers. Apply once
+    per sleeve (spec, then fear): "gross_total_usd" stays the whole account.
     """
     holdings = {b: dict(h) for b, h in full["holdings"].items()}
     spec_value = 0.0
@@ -168,10 +169,10 @@ def core_view(full: dict, state: dict) -> dict:
         "total_usd": round(core_total, 2),
         "total_crypto_usd": round(core_crypto, 2),
         "crypto_alloc_pct": round(core_crypto / core_total * 100, 1) if core_total > 0 else 0,
-        "spec": {"value": round(spec_value, 2), "open_cost": round(cost, 2),
+        sleeve: {"value": round(spec_value, 2), "open_cost": round(cost, 2),
                  "realised_pnl": round(realised, 2), "pnl": round(pnl, 2),
                  "positions": len(state["positions"])},
-        "gross_total_usd": full["total_usd"],
+        "gross_total_usd": full.get("gross_total_usd", full["total_usd"]),
     }
 
 
@@ -226,6 +227,12 @@ def parse_open(args: list[str]) -> tuple[str, float, float | None, float | None]
     return base, usd, stop, tp
 
 
+def stop_type_for(market: dict) -> str:
+    """A market stop where the pair allows it, else a stop-limit."""
+    order_types = ((market.get("info") or {}).get("orderTypes")) or []
+    return "STOP_LOSS" if "STOP_LOSS" in order_types else "STOP_LOSS_LIMIT"
+
+
 def check_open(exchange, base: str, usd: float, stop_pct: float | None,
                tp_pct: float | None, core_value: float, usdt_free: float) -> SpecPlan:
     """Every code-level check before a spec buy. Raises ValueError with the reason."""
@@ -249,7 +256,7 @@ def check_open(exchange, base: str, usd: float, stop_pct: float | None,
         exchange.load_markets()
     market = exchange.markets.get(symbol)
     if not market or not market.get("spot", True) or market.get("active") is False:
-        raise ValueError(f"{symbol} isn't a trading Binance spot pair")
+        raise ValueError(f"{symbol} isn't a trading {config.EXCHANGE_NAME} spot pair")
 
     budget = risk_settings.spec_budget(core_value)
     if budget <= 0:
@@ -280,10 +287,9 @@ def check_open(exchange, base: str, usd: float, stop_pct: float | None,
     if stop_pct is None:
         warnings.append("no stop: this position can go to zero (your budget caps the loss)")
 
-    order_types = ((market.get("info") or {}).get("orderTypes")) or []
     stop_type = None
     if stop_pct is not None:
-        stop_type = "STOP_LOSS" if "STOP_LOSS" in order_types else "STOP_LOSS_LIMIT"
+        stop_type = stop_type_for(market)
         if stop_type == "STOP_LOSS_LIMIT":
             warnings.append(f"{symbol} only allows stop-limit orders: the stop's limit sits "
                             f"{config.SPEC_STOP_LIMIT_GAP:.0%} under the trigger and may not "

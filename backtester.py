@@ -94,15 +94,13 @@ def fetch_backtest_data(exchange, months: int = 3):
     """
     Fetch 1h/4h/1d history for backtesting.
 
-    Always pulls from production Binance (public market data, no keys):
+    Always pulls from the production exchange (public market data, no keys):
     the sandbox exchange holds only ~40 days of candles, which silently
     shrank every "6 month" backtest to 6 weeks. The 4h/1d frames are what
     the trained model expects — without them 25/56 features were zero-filled.
     """
-    import ccxt
-    data_exchange = ccxt.binance({
-        "enableRateLimit": True, "options": {"defaultType": "spot"},
-    })
+    import market_data
+    data_exchange = market_data.public_exchange()
 
     import time
     hours = months * 30 * 24
@@ -576,15 +574,8 @@ if __name__ == "__main__":
                              "(e.g. --months 3 --offset 3 tests months 6..3 ago)")
     args = parser.parse_args()
 
-    import ccxt
-    exchange = ccxt.binance({
-        "apiKey": config.BINANCE_API_KEY,
-        "secret": config.BINANCE_SECRET,
-        "enableRateLimit": True,
-        "options": {"defaultType": "spot"},
-    })
-    if config.TESTNET:
-        exchange.set_sandbox_mode(True)
+    import market_data
+    exchange = market_data.public_exchange()     # backtests only read market data
 
     model_path = meta_path = None
     if args.holdout:

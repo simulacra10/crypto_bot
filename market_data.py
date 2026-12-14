@@ -13,8 +13,24 @@ logger = logging.getLogger(__name__)
 BINANCE_FUTURES_BASE = "https://fapi.binance.com"
 
 
+def exchange_class():
+    """ccxt class for config.EXCHANGE (ccxt.binanceus subclasses ccxt.binance)."""
+    return getattr(ccxt, config.EXCHANGE)
+
+
 def get_exchange() -> ccxt.binance:
-    exchange = ccxt.binance({
+    """The trading account: a simulated one on real prices in paper mode,
+    else config.EXCHANGE with your keys, sandboxed when TESTNET. Refuses a
+    testnet the exchange doesn't have — ccxt would send Binance.US keys to
+    binance.com's testnet."""
+    if config.PAPER:
+        import paper_exchange
+        return paper_exchange.PaperExchange(public_exchange())
+    if config.TESTNET and not config.TESTNET_AVAILABLE:
+        raise RuntimeError(
+            f"{config.EXCHANGE_NAME} has no testnet. Use PAPER=true for paper trading, "
+            f"or TESTNET=false to trade live (every trade asks for your approval).")
+    exchange = exchange_class()({
         "apiKey": config.BINANCE_API_KEY,
         "secret": config.BINANCE_SECRET,
         "enableRateLimit": True,
@@ -23,6 +39,12 @@ def get_exchange() -> ccxt.binance:
     if config.TESTNET:
         exchange.set_sandbox_mode(True)
     return exchange
+
+
+def public_exchange() -> ccxt.binance:
+    """Production market data from config.EXCHANGE — no keys, never the
+    sandbox (testnet candles are short and its volumes far from real)."""
+    return exchange_class()({"enableRateLimit": True, "options": {"defaultType": "spot"}})
 
 
 def get_fear_greed() -> dict:
@@ -230,7 +252,8 @@ def get_derivatives_data() -> dict:
     """
     Fetch BTC/USDT perpetual derivatives data from Binance Futures public API.
     Returns funding rate, open interest, and long/short ratio.
-    No auth required — these are public endpoints.
+    No auth required — these are public endpoints. None everywhere when
+    binance.com data isn't available (Binance.US).
     """
     result = {
         "funding_rate": None,
@@ -241,6 +264,8 @@ def get_derivatives_data() -> dict:
         "long_pct": None,
         "short_pct": None,
     }
+    if not config.BINANCE_COM_DATA:
+        return result
 
     # 1. Current funding rate
     try:

@@ -23,6 +23,8 @@ import logging
 import time
 from collections import deque
 from dataclasses import dataclass, field
+
+import config
 logger = logging.getLogger(__name__)
 
 # ── Detection thresholds ────────────────────────────────────────────────────
@@ -37,7 +39,8 @@ PRICE_HISTORY_MAXLEN = 600      # 10 min of per-second prices
 # ── WebSocket URLs ──────────────────────────────────────────────────────────
 
 SPOT_WS = "wss://stream.binance.com:9443/stream"
-FUTURES_WS = "wss://fstream.binance.com/stream"
+SPOT_WS_BY_EXCHANGE = {"binance": SPOT_WS, "binanceus": "wss://stream.binance.us:9443/stream"}
+FUTURES_WS = "wss://fstream.binance.com/stream"   # binance.com only (liquidations)
 
 DEFAULT_SYMBOLS = ["btcusdt", "ethusdt"]
 
@@ -90,6 +93,7 @@ class SymbolState:
     _volume_1m_history: deque = field(default_factory=lambda: deque(maxlen=60))
     current_1m_volume_usd: float = 0.0
     _current_1m_start: float = 0.0
+    _crash_seen_at: float = 0.0      # when the current ≥2% drop was first seen
 
     _liq_window: deque = field(default_factory=lambda: deque(maxlen=1000))
     liq_total_5m_usd: float = 0.0
@@ -324,7 +328,12 @@ async def _check_anomalies():
         if price_5m_ago and price_5m_ago > 0:
             change_pct = (ss.price / price_5m_ago - 1) * 100
 
-            if change_pct <= -CRASH_THRESHOLD_PCT:
+            if change_pct > -CRASH_THRESHOLD_PCT:
+                ss._crash_seen_at = 0.0
+            elif not ss._crash_seen_at:
+                ss._crash_seen_at = time.time()      # wait: one thin-book print isn't a crash
+            if (ss._crash_seen_at
+                    and time.time() - ss._crash_seen_at >= config.FLASH_CRASH_CONFIRM_SEC):
                 await _fire_anomaly(AnomalyEvent(
                     event_type="flash_crash",
                     severity="critical",
@@ -332,10 +341,10 @@ async def _check_anomalies():
                     price=ss.price,
                     change_pct=change_pct,
                     detail=f"{label} dropped {change_pct:.1f}% in {CRASH_WINDOW_SEC}s "
-                           f"(${price_5m_ago:,.0f} → ${ss.price:,.0f})",
+                           f"(${price_5m_ago:,.6g} → ${ss.price:,.6g})",
                 ))
 
-            elif change_pct >= BREAKOUT_THRESHOLD_PCT:
+            if change_pct >= BREAKOUT_THRESHOLD_PCT:
                 await _fire_anomaly(AnomalyEvent(
                     event_type="breakout",
                     severity="warning",
@@ -343,7 +352,7 @@ async def _check_anomalies():
                     price=ss.price,
                     change_pct=change_pct,
                     detail=f"{label} surged {change_pct:+.1f}% in {CRASH_WINDOW_SEC}s "
-                           f"(${price_5m_ago:,.0f} → ${ss.price:,.0f})",
+                           f"(${price_5m_ago:,.6g} → ${ss.price:,.6g})",
                 ))
 
         # 3. Volume spike detection
@@ -564,10 +573,11 @@ def _open_connections(symbols: list[str]) -> list:
         ss = _get_sym(sym)
         if not ss._current_1m_start:
             ss._current_1m_start = time.time()
-    _conn_tasks = [
-        asyncio.create_task(_connect_stream(SPOT_WS, spot_streams(symbols), "spot")),
-        asyncio.create_task(_connect_stream(FUTURES_WS, futures_streams(symbols), "futures")),
-    ]
+    _conn_tasks = [asyncio.create_task(_connect_stream(
+        SPOT_WS_BY_EXCHANGE[config.EXCHANGE], spot_streams(symbols), "spot"))]
+    if config.BINANCE_COM_DATA:     # Binance.US has no futures, so no liquidations
+        _conn_tasks.append(asyncio.create_task(
+            _connect_stream(FUTURES_WS, futures_streams(symbols), "futures")))
     _subscribed = list(symbols)
     return _conn_tasks
 

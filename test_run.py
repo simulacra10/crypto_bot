@@ -40,7 +40,7 @@ def test_binance():
     import market_data as md
 
     exchange = md.get_exchange()
-    mode = "TESTNET" if config.TESTNET else "🔴 LIVE"
+    mode = config.MODE_LABEL
     print(f"  Mode: {mode}")
 
     # Test market data
@@ -116,7 +116,7 @@ def test_executor(exchange, decision, snap, port):
     header("5/6  EXECUTOR (dry run)")
     import config
 
-    print(f"  Mode: {'TESTNET' if config.TESTNET else '🔴 LIVE'}")
+    print(f"  Mode: {config.MODE_LABEL}")
     print(f"  Would execute: {decision['action'].upper()} ${decision['trade_usd']:.2f}")
 
     if decision["action"] == "hold":

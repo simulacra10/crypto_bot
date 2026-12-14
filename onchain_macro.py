@@ -22,6 +22,8 @@ import logging
 
 import requests
 
+import config
+
 logger = logging.getLogger(__name__)
 
 REQUEST_TIMEOUT = 10
@@ -92,6 +94,8 @@ def get_exchange_net_flow() -> dict:
     Uses Binance wallet balance as a proxy (free, public).
     """
     result = {"direction": "unknown", "detail": ""}
+    if not config.BINANCE_COM_DATA:
+        return result   # reads binance.com's volume; blocked from the US
 
     try:
         # Check Binance BTC balance from blockchain.info known addresses

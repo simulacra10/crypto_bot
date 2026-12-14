@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
@@ -682,6 +683,10 @@ def get_derivatives(x_api_key: str = Header(None)):
     for symbol, label in [("BTCUSDT", "btc"), ("ETHUSDT", "eth")]:
         data = {"funding_rate": None, "oi": None, "long_short_ratio": None,
                 "long_pct": None, "short_pct": None}
+        if not config.BINANCE_COM_DATA:      # Binance.US: no futures
+            data["pressure"] = "unavailable"
+            result[label] = data
+            continue
         try:
             r = requests.get("https://fapi.binance.com/fapi/v1/premiumIndex",
                              params={"symbol": symbol}, timeout=5)
@@ -802,4 +807,6 @@ def startup():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8100)
+    # plain HTTP: this machine only unless API_HOST says otherwise (put
+    # nginx with HTTPS in front, as install.sh's service does)
+    uvicorn.run(app, host=os.getenv("API_HOST", "127.0.0.1"), port=8100)

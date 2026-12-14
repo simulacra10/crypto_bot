@@ -46,6 +46,7 @@ class Ex:
     def __init__(self, open_orders=(), fill_ratio=1.0, price=100.0):
         self.open_orders = list(open_orders)
         self.fill_ratio, self.price = fill_ratio, price
+        self.held = sum(float(o.get("amount") or 0) for o in self.open_orders) or 10.0
         self.cancelled, self.created, self.sells, self.buys = [], [], [], []
         self.markets = {SOL: {"limits": {"cost": {"min": 5.0}, "amount": {"min": 0.001}}}}
 
@@ -58,61 +59,57 @@ class Ex:
     def fetch_open_orders(self, symbol):
         return list(self.open_orders)
 
+    def fetch_ticker(self, symbol):
+        return {"last": self.price}
+
+    def fetch_balance(self):           # what's left after the sells so far
+        held = max(0.0, self.held - sum(s * self.fill_ratio for s in self.sells))
+        return {"SOL": {"total": held, "free": held}}
+
     def cancel_order(self, oid, symbol):
         self.cancelled.append(oid)
         self.open_orders = [o for o in self.open_orders if o["id"] != oid]
 
-    def create_market_sell_order(self, symbol, qty):
+    def create_market_sell_order(self, symbol, qty, params=None):
         filled = qty * self.fill_ratio
         self.sells.append(qty)
-        return {"filled": filled, "cost": filled * self.price,
+        return {"status": "closed", "filled": filled, "cost": filled * self.price,
                 "status": "closed" if filled else "expired"}
 
     def create_market_buy_order_with_cost(self, symbol, cost, params=None):
         self.buys.append(cost)
-        return {"filled": cost / self.price, "cost": cost}
+        return {"status": "closed", "filled": cost / self.price, "cost": cost}
 
     def create_order(self, symbol, type, side, amount, price=None, params=None):
         self.created.append({"type": type, "amount": float(amount), "params": params or {}})
-        return {"id": f"new-{len(self.created)}"}
+        self.open_orders.append({**stop(f"new-{len(self.created)}", float(amount),
+                                        cid=(params or {}).get("newClientOrderId"),
+                                        trigger=float((params or {}).get("stopPrice") or 0)),
+                                 "type": type, "price": price, "info": {"type": type}})
+        return {"id": f"new-{len(self.created)}", "status": "open", "type": type, "side": "sell", "amount": float(amount), "remaining": float(amount), "price": price, "stopPrice": (params or {}).get("stopPrice")}
 
 
 class OnlyOwnOrdersAreCancelled(unittest.TestCase):
     def setUp(self):
-        p = mock.patch.object(executor, "ORDER_TAGGING_SINCE_MS", CUTOFF)
-        p.start()
-        self.addCleanup(p.stop)
         self.ex = Ex([stop("tagged", 1, cid="cbot-sl-abc", ts=CUTOFF + 5),
-                      stop("legacy", 1, cid="x-R4BD3S82abc", ts=CUTOFF - 5),
+                      stop("old-manual", 1, cid="web_1a2b", ts=CUTOFF - 5),
+                      stop("untagged", 1, cid=None, ts=CUTOFF - 9),
                       stop("yours", 1, cid="web_7f3a", ts=CUTOFF + 9)])
 
-    def test_your_order_is_left_alone(self):
+    def test_only_tagged_orders_are_the_bots(self):
+        """Re-audit (2026-12-14): untagged orders older than tagging used to
+        count as the bot's — which included orders you placed by hand."""
         cancelled = executor._cancel_open_orders(self.ex, SOL)
-        self.assertEqual([o["id"] for o in cancelled], ["tagged", "legacy"])
-        self.assertEqual([o["id"] for o in self.ex.open_orders], ["yours"])
-
-    def test_with_no_known_cutoff_only_tagged_orders_count(self):
-        with mock.patch.object(executor, "ORDER_TAGGING_SINCE_MS", None):
-            cancelled = executor._cancel_open_orders(self.ex, SOL)
         self.assertEqual([o["id"] for o in cancelled], ["tagged"])
+        self.assertEqual([o["id"] for o in self.ex.open_orders],
+                         ["old-manual", "untagged", "yours"])
 
     def test_placing_a_stop_keeps_your_order_and_tags_the_new_one(self):
         executor._place_exit_orders(self.ex, SOL, 2.0, 90.0)
-        self.assertEqual([o["id"] for o in self.ex.open_orders], ["yours"])
+        self.assertEqual([o["id"] for o in self.ex.open_orders],
+                         ["old-manual", "untagged", "yours", "new-1"])
         self.assertTrue(self.ex.created[-1]["params"]["newClientOrderId"].startswith("cbot-sl-"))
         self.assertLessEqual(len(self.ex.created[-1]["params"]["newClientOrderId"]), 36)
-
-    def test_cutoff_is_recorded_once_at_startup(self):
-        store = {}
-        with mock.patch.object(main.db, "get_state", side_effect=store.get), \
-             mock.patch.object(main.db, "set_state", side_effect=store.__setitem__), \
-             mock.patch.object(executor, "ORDER_TAGGING_SINCE_MS", None):
-            main._init_order_tagging()
-            first = executor.ORDER_TAGGING_SINCE_MS
-            store[main.ORDER_TAGGING_KEY] = "123"
-            main._init_order_tagging()
-            self.assertEqual(executor.ORDER_TAGGING_SINCE_MS, 123)
-        self.assertIsNotNone(first)
 
 
 class PartialSells(unittest.TestCase):
@@ -188,7 +185,7 @@ class BuysSpendAtMostTheAmount(unittest.TestCase):
 class HaltPersistence(unittest.TestCase):
     def test_stop_says_when_the_halt_was_not_saved(self):
         update = mock.MagicMock()
-        update.message.reply_text = mock.AsyncMock()
+        update.effective_message.reply_text = mock.AsyncMock()
 
         async def noop(*a, **k):
             return None
@@ -199,7 +196,7 @@ class HaltPersistence(unittest.TestCase):
              mock.patch.object(main.ws_stream, "stop", noop), \
              mock.patch.multiple(main, bot_active=True, analysis_loop=None, _ws_tasks=[]):
             asyncio.run(main.cmd_stop(update, None))
-        self.assertIn("could NOT be saved", update.message.reply_text.call_args.args[0])
+        self.assertIn("could NOT be saved", update.effective_message.reply_text.call_args.args[0])
 
     def test_boot_does_not_trade_when_the_halt_cannot_be_read(self):
         app = mock.MagicMock()
@@ -223,9 +220,9 @@ class GridAndApi(unittest.TestCase):
         importlib.reload(config)            # back to the real environment
 
     def test_grid_runs_on_testnet_only(self):
-        self.assertFalse(self.reload(GRID_ENABLED="true", TESTNET="false"))
-        self.assertTrue(self.reload(GRID_ENABLED="true", TESTNET="true"))
-        self.assertFalse(self.reload(GRID_ENABLED="false", TESTNET="true"))
+        self.assertFalse(self.reload(GRID_ENABLED="true", TESTNET="false", EXCHANGE="binance", PAPER="false"))
+        self.assertTrue(self.reload(GRID_ENABLED="true", TESTNET="true", EXCHANGE="binance", PAPER="false"))
+        self.assertFalse(self.reload(GRID_ENABLED="false", TESTNET="true", EXCHANGE="binance", PAPER="false"))
 
     def test_api_unit_binds_to_loopback_by_default(self):
         text = (Path(__file__).resolve().parent.parent / "deploy" / "install.sh").read_text()

@@ -123,7 +123,9 @@ def _run_market_agent(snapshot: dict, ws_context: str = "", coin: dict | None = 
     fr_ann_str = f"{fr_ann}% APR" if fr_ann is not None else ""
     oi_btc = snapshot.get("open_interest_btc")
     oi_usd = snapshot.get("open_interest_usd")
-    oi_str = f"{oi_btc:,.0f} {base} (${oi_usd/1e6:,.0f}M)" if oi_btc and oi_usd else "N/A (no Binance futures market)"
+    oi_str = f"{oi_btc:,.0f} {base} (${oi_usd/1e6:,.0f}M)" if oi_btc and oi_usd else (
+        "N/A (no Binance futures market)" if config.BINANCE_COM_DATA
+        else f"N/A (no futures data on {config.EXCHANGE_NAME})")
     ls_ratio = snapshot.get("long_short_ratio")
     ls_str = f"{ls_ratio}" if ls_ratio else "N/A"
     long_pct = snapshot.get("long_pct")

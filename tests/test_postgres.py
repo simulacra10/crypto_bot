@@ -51,6 +51,9 @@ class Postgres(unittest.TestCase):
     def setUpClass(cls):
         cls.patch = mock.patch.object(config, "DATABASE_URL", URL)
         cls.patch.start()
+        from tests import REAL_ATOMIC   # unit tests run atomic() as a plain block
+        cls.patch_tx = mock.patch.object(db, "atomic", REAL_ATOMIC)
+        cls.patch_tx.start()
         db._local.conn = None
         db._db().execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
         db.init()
@@ -59,6 +62,7 @@ class Postgres(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         db._local.conn = None
+        cls.patch_tx.stop()
         cls.patch.stop()
 
     def test_every_sql_statement_prepares(self):
@@ -88,6 +92,78 @@ class Postgres(unittest.TestCase):
         db.set_state("positionXfake", "{}")       # LIKE must treat _ literally
         self.assertIn("DOGE/USDT", db.list_position_symbols())
         self.assertNotIn("Xfake", " ".join(db.list_position_symbols()))
+
+    def test_trading_history_is_detected(self):
+        for k in ("spec_sleeve", "paper_account"):
+            db.clear_state(k)
+        db._execute("DELETE FROM trades")
+        db._execute("DELETE FROM bot_state WHERE k LIKE 'position%%'")
+        db.set_state("positionXfake", "{}")           # _ is literal in the LIKE
+        db.set_state("halted", "x")                   # a halt alone isn't history
+        self.assertFalse(db.has_trading_history())
+        db.set_state("paper_account", "{}")
+        self.assertTrue(db.has_trading_history())
+        db.clear_state("paper_account")
+        db.update_position("DOGE/USDT", "buy", 1.0, 1.0)
+        self.assertTrue(db.has_trading_history())
+        db.clear_state("halted")
+
+    def test_a_failed_booking_keeps_the_journal_entry(self):
+        """database.atomic: the entry's delete and the booking commit together."""
+        import order_journal
+        j = order_journal.DbJournal()
+        j.put("cbot-sell-t1", {"symbol": "ETH/USDT", "side": "sell"})
+        with self.assertRaises(RuntimeError):
+            with db.atomic():
+                self.assertTrue(j.drop("cbot-sell-t1"))
+                db.update_position("ETH/USDT", "sell", 1.0, 2500.0)
+                raise RuntimeError("booking failed")
+        self.assertIn("cbot-sell-t1", j.all(), "rolled back with the booking")
+        with db.atomic():
+            self.assertTrue(j.drop("cbot-sell-t1"))
+        self.assertFalse(j.drop("cbot-sell-t1"), "only one caller ever owns it")
+        self.assertEqual(j.all(), {})
+
+    def test_the_previous_versions_pending_orders_move_into_the_journal(self):
+        import json
+        import order_journal
+        j = order_journal.DbJournal()
+        db.set_state(order_journal.LEGACY_KEY, json.dumps(
+            {"cbot-sell-l1": {"symbol": "ETH/USDT", "side": "sell", "ts": 1}}))
+        self.assertEqual(j.migrate(), 1)
+        self.assertEqual(j.get("cbot-sell-l1")["book"], "legacy")
+        self.assertIsNone(db.get_state(order_journal.LEGACY_KEY))
+        self.assertEqual(j.migrate(), 0)
+        j.drop("cbot-sell-l1")
+
+    def test_two_settlers_of_one_order_book_it_once(self):
+        """A /start recovery and a late dispatch settling the same fill: the
+        second delete waits for the first transaction, then finds nothing."""
+        import threading
+        import order_journal
+        j = order_journal.DbJournal()
+        j.put("cbot-buy-t2", {"symbol": "ETH/USDT", "side": "buy"})
+        got, first_in = {}, threading.Event()
+        release = threading.Event()
+
+        def settle(name, hold):
+            db._local.conn = None                 # each thread its own connection
+            with db.atomic():
+                got[name] = j.drop("cbot-buy-t2")
+                if hold:
+                    first_in.set()
+                    release.wait(5)
+        a = threading.Thread(target=settle, args=("a", True))
+        a.start()
+        first_in.wait(5)
+        b = threading.Thread(target=settle, args=("b", False))
+        b.start()
+        b.join(0.5)
+        self.assertTrue(b.is_alive(), "the second settler waits for the first")
+        release.set()
+        a.join(5)
+        b.join(5)
+        self.assertEqual(got, {"a": True, "b": False})
 
     def test_trades_round_trip_like_mysql(self):
         tid = db.log_trade({"action": "buy", "success": True, "amount_usd": 7.5,

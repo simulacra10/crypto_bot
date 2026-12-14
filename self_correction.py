@@ -41,8 +41,8 @@ def _market_price(symbol: str, at_ts_ms: int | None = None) -> float:
     """
     global _data_ex
     if _data_ex is None:
-        import ccxt
-        _data_ex = ccxt.binance({"enableRateLimit": True, "options": {"defaultType": "spot"}})
+        import market_data
+        _data_ex = market_data.public_exchange()
     if at_ts_ms is not None:
         hour_ms = at_ts_ms - (at_ts_ms % 3_600_000)
         candles = _data_ex.fetch_ohlcv(symbol, "1h", since=hour_ms, limit=1)

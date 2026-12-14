@@ -60,7 +60,7 @@ class Prefilter(StoreCase):
             ({"base": "BTC"}, "core coin"),
             ({"base": "NOPE"}, "no trading Binance"),
             ({"qv": 200_000}, "volume"),
-            ({"age_days": 3}, "days of Binance history"),
+            ({"age_days": 3}, "days of Binance"),
             ({"cg": 0.00002}, "different token"),          # ticker collision
             ({"cg": None}, "different token"),
         ]
@@ -194,6 +194,16 @@ class OfferFlow(StoreCase):
         buy.assert_not_called()
         self.assertEqual(rec["status"], "refused")
         self.assertIn("stopped", self.said[-1])
+
+    def test_a_press_after_a_stop_and_start_is_void(self):
+        """Re-audit: a suggestion stays open 12 h; /stop then /start made an
+        old press valid again."""
+        with mock.patch.object(main, "_session_id", 3), \
+             self.choose(1.0, then=lambda: setattr(main, "_session_id", 4)), \
+             mock.patch.object(executor, "spec_buy") as buy:
+            rec = self.run_offer()
+        buy.assert_not_called()
+        self.assertEqual(rec["status"], "refused")
 
     def test_take_it_buys_and_records(self):
         with self.choose(1.0):
