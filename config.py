@@ -284,6 +284,14 @@ SPEC_EXCLUDED_BASES = {
 
 # Bot behaviour
 ANALYSIS_INTERVAL_HOURS = 4   # Run Claude analysis every 4 hours
+# Flash-crash alerts (ws_stream): a drop of 2% in 5 minutes must hold this
+# long to count — on thin Binance.US books one trade can print 2% lower and
+# recover in seconds. Each alert wakes a full extra analysis cycle (≈3
+# Claude calls per coin), so at most one per EMERGENCY_MIN_GAP_MIN.
+# Measured on 30 days of Binance.US candles (BTC/ETH/SOL/XRP, Dec 2026):
+# 36 wakes a month before, 12 with both.
+FLASH_CRASH_CONFIRM_SEC = 60
+EMERGENCY_MIN_GAP_MIN   = 60
 
 # Outcome evaluation — how long after a decision we mark it to market to
 # judge it. 4h was too short: in a range-bound market almost nothing moved

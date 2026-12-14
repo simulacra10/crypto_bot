@@ -499,6 +499,7 @@ async def _check_circuit_breakers(total: float) -> bool:
 # ── WebSocket anomaly handler ──────────────────────────────────────────────
 
 _emergency_trigger: "ws_stream.AnomalyEvent | None" = None  # the critical event that woke the loop
+_last_emergency_at: float = 0.0     # time.time() of the last emergency wake
 
 
 async def _on_anomaly(event: ws_stream.AnomalyEvent):
@@ -512,11 +513,18 @@ async def _on_anomaly(event: ws_stream.AnomalyEvent):
     analysis, which announces itself once with the trigger and then reports
     its decision. If the bot is halted and cannot act, send one compact line.
     """
-    global _emergency_trigger
+    global _emergency_trigger, _last_emergency_at
     if event.severity != "critical":
         return
 
     if _emergency_event and bot_active:
+        since = time.time() - _last_emergency_at
+        if since < config.EMERGENCY_MIN_GAP_MIN * 60:
+            # it still reaches the next analysis through get_ws_context
+            logger.info("Emergency wake skipped: %s — last one %.0f min ago (min gap %d)",
+                        event.event_type, since / 60, config.EMERGENCY_MIN_GAP_MIN)
+            return
+        _last_emergency_at = time.time()
         logger.info("Emergency wake: %s — triggering immediate analysis", event.event_type)
         _emergency_trigger = event
         _emergency_event.set()

@@ -26,7 +26,7 @@ class AnomalyAlerts(unittest.TestCase):
     def setUp(self):
         self.sent: list[str] = []
         self._orig = (main.notify, main.bot_active, main._emergency_event,
-                      getattr(main, "_emergency_trigger", None))
+                      getattr(main, "_emergency_trigger", None), main._last_emergency_at)
 
         async def fake_notify(text, *a, **k):
             self.sent.append(text)
@@ -35,10 +35,11 @@ class AnomalyAlerts(unittest.TestCase):
         main.bot_active = True
         main._emergency_event = asyncio.Event()
         main._emergency_trigger = None
+        main._last_emergency_at = 0.0
 
     def tearDown(self):
         (main.notify, main.bot_active, main._emergency_event,
-         main._emergency_trigger) = self._orig
+         main._emergency_trigger, main._last_emergency_at) = self._orig
 
     def fire(self, event):
         asyncio.run(main._on_anomaly(event))
@@ -82,3 +83,77 @@ class AnomalyAlerts(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FlashCrashOnThinMarkets(unittest.TestCase):
+    """Binance.US (2026-12-14): one trade on a thin book can print 2% lower
+    and recover within seconds, and every flash crash wakes a full extra
+    cycle. 30 days of candles: 36 wakes a month, 12 with these two rules."""
+
+    def setUp(self):
+        from unittest import mock
+        self.mock = mock
+        self.now = 1_000_000.0
+        self.fired = []
+        p = [mock.patch.object(ws_stream.time, "time", lambda: self.now),
+             mock.patch.object(ws_stream, "_fire_anomaly", self.capture),
+             mock.patch.object(ws_stream, "_symbols", {})]
+        for x in p:
+            x.start()
+            self.addCleanup(x.stop)
+        self.ss = ws_stream._get_sym("solusdt")
+
+    async def capture(self, event):
+        self.fired.append(event.event_type)
+
+    def tick(self, price, seconds=2):
+        """Advance the clock and run the detector, as the 2 s loop does."""
+        self.now += seconds
+        self.ss.price = price
+        self.ss.price_history.append((self.now, price))
+        asyncio.run(ws_stream._check_anomalies())
+
+    def flat_then(self, price):
+        for _ in range(150):           # 5 minutes at 100
+            self.tick(100.0)
+        self.tick(price)
+
+    def test_a_print_that_recovers_is_not_a_crash(self):
+        self.flat_then(97.0)
+        for _ in range(10):            # 20 s later it's back
+            self.tick(99.5)
+        self.assertNotIn("flash_crash", self.fired)
+
+    def test_a_drop_that_holds_a_minute_is(self):
+        self.flat_then(97.0)
+        for _ in range(25):            # 50 s: not yet
+            self.tick(97.0)
+        self.assertNotIn("flash_crash", self.fired)
+        for _ in range(6):
+            self.tick(97.0)
+        self.assertIn("flash_crash", self.fired)
+
+    def test_a_surge_is_still_reported(self):
+        self.flat_then(103.0)
+        self.assertIn("breakout", self.fired)
+
+
+class EmergencyCyclesAreSpaced(unittest.TestCase):
+    setUp, tearDown, fire = AnomalyAlerts.setUp, AnomalyAlerts.tearDown, AnomalyAlerts.fire
+
+    def test_a_second_crash_within_the_hour_does_not_wake_again(self):
+        from unittest import mock
+        with mock.patch.object(main, "_last_emergency_at", 0.0), \
+             mock.patch.object(main.time, "time", side_effect=[10_000.0, 10_000.0, 11_000.0]):
+            self.fire(_event("flash_crash", "critical"))
+            self.assertTrue(main._emergency_event.is_set())
+            main._emergency_event.clear()              # the cycle ran
+            self.fire(_event("flash_crash", "critical", symbol="ethusdt"))
+        self.assertFalse(main._emergency_event.is_set())
+
+    def test_after_the_gap_it_wakes(self):
+        from unittest import mock
+        with mock.patch.object(main, "_last_emergency_at", 10_000.0), \
+             mock.patch.object(main.time, "time", return_value=10_000.0 + 61 * 60):
+            self.fire(_event("flash_crash", "critical"))
+        self.assertTrue(main._emergency_event.is_set())

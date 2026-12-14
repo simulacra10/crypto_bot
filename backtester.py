@@ -575,7 +575,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     import market_data
-    exchange = market_data.get_exchange()
+    exchange = market_data.public_exchange()     # backtests only read market data
 
     model_path = meta_path = None
     if args.holdout:

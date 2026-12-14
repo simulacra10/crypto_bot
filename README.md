@@ -73,7 +73,7 @@ An **open-source AI cryptocurrency trading bot** built with **Claude AI (Anthrop
 
 ### Real-Time Monitoring
 - **Binance.US WebSocket Streams** — Live price updates for every coin traded or held (BTC always)
-- **Flash Crash Detection** — >2% drop in 5 minutes → Telegram alert + emergency analysis
+- **Flash Crash Detection** — a >2% drop in 5 minutes that holds for a minute → Telegram alert + emergency analysis (at most one an hour)
 - **Volume Spike Detection** — 5× above average triggers alert
 - **Liquidation Cascade Monitoring** — Futures liquidation data from binance.com (not available on Binance.US)
 
@@ -348,10 +348,10 @@ The bot is set up for Binance.US (`EXCHANGE=binanceus`, the default). The origin
 - **No testnet.** [Paper trading](#paper-trading), the default, stands in for it: a simulated account on real Binance.US prices.
 - **Fewer coins.** Binance.US trades about 1% of binance.com's volume, so a coin needs $500k of 24h volume to be traded (binance.com: $20M). Today that keeps BTC, ETH, SOL and XRP; `/universe` shows what was dropped and why. The volumes are checked at every start, so coins come back if they pick up.
 - **No futures data.** Funding rates, open interest, long/short ratios and liquidations come from binance.com futures, so the analysis shows them as N/A, as it does binance.com's whale and exchange-flow reads.
-- **The ML model is trained on Binance.US.** A model trained on binance.com gives no signal here: its volume features learned volumes about 100 times higher. On its first cycle the bot retrains on Binance.US history, which takes several minutes.
+- **The ML model is trained on Binance.US.** A model trained on binance.com gives no signal here: its volume features learned volumes about 100 times higher. On its first cycle the bot retrains on Binance.US history, which took 18 minutes on 8 cores in testing. A test run (December 2026), trained on 3 years ending 3 months ago and backtested on the 3 months it never saw: 6 trades, 5 wins, +0.33%, 0.14% maximum drawdown. With its signals lagged 24 hours, the same backtest loses (2 wins in 7, −0.36%), so the harness isn't leaking. Six trades is far too few to show an edge; treat it as a check that the pipeline works on Binance.US, not as evidence it makes money. Its 89% cross-validation accuracy means little: 87% of the labels are "hold".
 - **Fees.** Check your Binance.US fee tier and set `DECISION_COST_PCT` (fee plus slippage per side, in %), so trade results are measured net of what you really pay.
 - **USDT pairs.** The bot trades USDT pairs, which have the most volume on Binance.US. Convert the USD you deposit to USDT in your spot wallet.
-- **Thin markets.** The flash-crash (2% in 5 minutes) and volume-spike (5×) alerts were tuned on binance.com. They may fire more often on thinner markets, and each one starts an extra analysis.
+- **Thin markets.** On a thin order book one trade can print 2% lower and recover in seconds, and every flash-crash alert starts a full extra analysis. So a drop must hold for 60 seconds to count (`FLASH_CRASH_CONFIRM_SEC`), and emergency analyses run at most once an hour (`EMERGENCY_MIN_GAP_MIN`). On 30 days of Binance.US candles that cut the extra cycles from 36 a month to 12.
 
 Outside the US, set `EXCHANGE=binance` to trade on binance.com, with the futures data; its testnet is `PAPER=false` with `TESTNET=true`.
 
@@ -414,6 +414,7 @@ These are code settings: change them in `config.py` and restart the bot.
 | `ASSET_CONFIG` / `DEFAULT_ASSET_LIMITS` | BTC $6–15 / 60%, ETH $6–10 / 25%, others $6–8 / 15% | Per-coin trade size and max share of the portfolio |
 | `UNIVERSE_MIN_QUOTE_VOLUME_USD` | $500k ($20M on binance.com) | Minimum 24h volume to stay in the universe (skipped on testnet) |
 | `ANALYSIS_INTERVAL_HOURS` | 4 | Time between cycles |
+| `FLASH_CRASH_CONFIRM_SEC` / `EMERGENCY_MIN_GAP_MIN` | 60 s / 60 min | A 2%-in-5-minutes drop must hold this long to wake an emergency analysis, and emergency analyses are at least this far apart |
 | `TAKE_PROFIT_PCT` | 1.5 | The bot sells a position this % above its average entry |
 | `APPROVAL_MAX_DRIFT_PCT` | 2% | A live trade isn't placed if the price moved more than this while you were approving |
 | `RISK_CEILINGS` | max trade $30, crypto 90%, one coin 60%, spec 25% | The most `/risk` can ever allow |
