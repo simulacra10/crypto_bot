@@ -482,9 +482,12 @@ def analyze(snapshot: dict, portfolio: dict, exchange=None) -> dict:
     # ML prediction (fast — local inference, no API call)
     ml_ctx = ""
     ml_data = {}
-    if exchange:
-        ml_data = ml_signal.predict(exchange)
-        ml_ctx = ml_signal.get_ml_context(exchange)
+    symbol = snapshot.get("symbol") or config.SYMBOL
+    if exchange and ml_signal.has_model_for(symbol):
+        # Only the asset the model was trained on gets ML input. Other assets
+        # get none: no prompt section, no gate flags, no 3x gate sizing.
+        ml_data = ml_signal.predict(exchange, symbol)
+        ml_ctx = ml_signal.get_ml_context(exchange, symbol, data=ml_data)
         # Persist the live ML state so the dashboard can show gates vs probs
         try:
             db.set_state("ml_status", json.dumps({
