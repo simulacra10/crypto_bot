@@ -52,6 +52,7 @@ from telegram.ext import (
 import coin_selection
 import config
 import risk_settings
+import fear_sleeve
 import spec_sleeve
 import spec_suggest
 import universe
@@ -292,6 +293,13 @@ def _book_recovered(cid: str, e: dict, filled: float, cost: float) -> None:
             spec_sleeve.record_open(symbol, filled, cost, e.get("stop_pct"), e.get("tp_pct"))
         else:
             spec_sleeve.record_sell(symbol, filled, cost)
+    elif e.get("book") == "fear":
+        if side == "buy":     # the day it was placed for: the rule buys once a day
+            day = (datetime.datetime.fromtimestamp(e["ts"], datetime.timezone.utc)
+                   .date().isoformat() if e.get("ts") else None)
+            fear_sleeve.record_buy(filled, cost, day=day)
+        else:
+            fear_sleeve.record_sell(filled, cost)
     elif e.get("manual"):     # /buy: a position, but not one of the strategy's trades
         db.update_position(symbol, side, filled, cost)
     else:
@@ -590,6 +598,8 @@ async def _check_take_profit(exchange, snap: dict) -> bool:
         balance = exchange.fetch_balance()
         actual, _ = md.held(balance, base)
         _, usdt_free = md.held(balance, "USDT")
+        # the fear sleeve's coins aren't the core position's to sell
+        actual = max(0.0, actual - fear_sleeve.held_qty(_fear_state(), base))
     except Exception:
         actual = pos["qty"]
     sell_qty = min(pos["qty"], actual)
@@ -681,6 +691,7 @@ async def _recheck_take_profit(ex, symbol: str, base: str, pos: dict, price: flo
     try:
         fresh = float((await asyncio.to_thread(ex.fetch_ticker, symbol))["last"])
         held, _ = md.held(await asyncio.to_thread(ex.fetch_balance), base)
+        held = max(0.0, held - fear_sleeve.held_qty(_fear_state(), base))
     except Exception as exc:
         await refuse(f"couldn't re-check price and balance ({exc})")
         return None
@@ -1154,14 +1165,30 @@ def _spec_state() -> dict:
         return {"positions": {}, "realised_pnl": 0.0}
 
 
+def _fear_state() -> dict:
+    """The fear sleeve ledger; empty (with a warning) if it can't be read."""
+    try:
+        return fear_sleeve.load()
+    except Exception as exc:
+        logger.warning("Could not read the fear sleeve — treating it as empty: %s", exc)
+        return {"positions": {}, "realised_pnl": 0.0}
+
+
+def _fear_reserved(base: str) -> float:
+    """Coins of `base` the fear sleeve holds — never under the core's stops
+    (executor.reserved_qty, set at startup)."""
+    return fear_sleeve.held_qty(fear_sleeve.load(), base)
+
+
 def _core_portfolio() -> dict:
     """
     The portfolio the CORE strategy and its circuit breakers see: every coin
-    held, minus the spec sleeve's holdings and P&L (spec_sleeve.core_view).
-    full["spec"] carries the sleeve's numbers; full["gross_total_usd"] the
-    whole account.
+    held, minus the spec and fear sleeves' holdings and P&L
+    (spec_sleeve.core_view). full["spec"] and full["fear"] carry the sleeves'
+    numbers; full["gross_total_usd"] the whole account.
     """
-    return spec_sleeve.core_view(multi_asset.get_full_portfolio(exchange), _spec_state())
+    full = spec_sleeve.core_view(multi_asset.get_full_portfolio(exchange), _spec_state())
+    return spec_sleeve.core_view(full, _fear_state(), "fear")
 
 
 def _cycle_symbols() -> list[str]:
@@ -1243,6 +1270,10 @@ async def run_cycle():
     btc_snap = await _portfolio_phase()
     if btc_snap is None:
         return
+    try:   # the fear sleeve's rule: buy BTC once a day in extreme fear
+        await _fear_check(btc_snap)
+    except Exception:
+        logger.exception("Fear sleeve check failed")
     try:   # which coins to analyse: anchors + open positions + the top N
         _selection = await asyncio.to_thread(_select_coins)
     except Exception as exc:
@@ -2224,6 +2255,9 @@ async def cmd_status(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
                f"position(s), P&L {full['spec']['pnl']:+.2f}  |  account "
                f"${full['gross_total_usd']:.2f}\n" if full["spec"]["positions"]
                or full["spec"]["realised_pnl"] else "")
+            + (f"Fear sleeve: ${full['fear']['value']:.2f} of BTC (cost "
+               f"${full['fear']['open_cost']:.2f}), P&L {full['fear']['pnl']:+.2f}  |  "
+               f"/fear\n" if full["fear"]["positions"] or full["fear"]["realised_pnl"] else "")
             + (f"{exchange.summary()}\n" if getattr(exchange, "paper", False) else "")
             + f"{' | '.join(ws_lines)}",
             parse_mode="Markdown",
@@ -3231,6 +3265,229 @@ async def _buy_flow(base: str, amount: float, pct: bool,
     await _say(msg)
 
 
+# ── Fear sleeve (/fear, fear_sleeve.py) ────────────────────────────────────
+
+# One fear order at a time: the rule's buy and /fear sell can't overlap
+_fear_order_lock = asyncio.Lock()
+_fear_asking = False        # live: a buy is waiting for your ✅ — don't ask again
+
+
+def _utc_today() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+
+
+def _fear_plan(fear_greed, today: str, snap: dict | None = None) -> dict:
+    """Today's fear buy as the rule sees it now (fear_sleeve.plan_buy), with
+    what it was decided on."""
+    symbol = config.FEAR_SYMBOL
+    full = _core_portfolio()
+    state = _fear_state()
+    budget = risk_settings.fear_budget(full["total_usd"])
+    plan = {"usd": 0.0, "why": "the fear sleeve is off (no budget)", "tell": False,
+            "state": state, "budget": budget, "price": None}
+    if budget <= 0:
+        return plan
+    price = (snap["price"] if snap and snap.get("symbol", config.SYMBOL) == symbol
+             else float(exchange.fetch_ticker(symbol)["last"]))
+    usd, why, tell = fear_sleeve.plan_buy(
+        state, budget, risk_settings.get("fear_daily"), fear_greed, today,
+        full["usdt"], executor._min_notional(exchange, symbol))
+    plan.update(usd=usd, why=why, tell=tell, price=price)
+    return plan
+
+
+async def _fear_check(snap: dict) -> None:
+    """
+    The fear sleeve's rule, once per analysis: buy fear_daily of FEAR_SYMBOL
+    when the Fear & Greed index is under FEAR_BUY_BELOW and it hasn't bought
+    today (UTC). Paper trading buys without asking; live trading asks ✅ in
+    the background (the analysis doesn't wait), and a no skips the day.
+    """
+    global _fear_asking
+    if _fear_asking:
+        return
+    session = _session_id
+    today = _utc_today()
+    fg, label = snap.get("fear_greed"), snap.get("fear_greed_lbl") or ""
+    plan = await asyncio.to_thread(_fear_plan, fg, today, snap)
+    if not plan["usd"]:
+        logger.info("Fear sleeve: no buy — %s", plan["why"])
+        if plan["tell"] and plan["state"].get("last_note_day") != today:
+            await asyncio.to_thread(fear_sleeve.mark_day, "last_note_day", today)
+            await _say(f"😨 Fear sleeve: no buy today — {plan['why']}.")
+        return
+    if config.LIVE:
+        _fear_asking = True
+        _background(_fear_ask_then_buy(plan, fg, label, today, session))
+        return
+    await _fear_buy(plan, fg, label, today, session)
+
+
+async def _fear_ask_then_buy(plan: dict, fg, label: str, today: str, session) -> None:
+    global _fear_asking
+    base = config.FEAR_SYMBOL.split("/")[0]
+    try:
+        text = (f"😨 FEAR SLEEVE BUY — CONFIRM\n\nBuy ${plan['usd']:.2f} of {base} "
+                f"@ ~${plan['price']:,.2f}\nFear & Greed {fg} ({label}): under "
+                f"{config.FEAR_BUY_BELOW}\nNo stop, no take-profit — the sleeve holds "
+                f"until you /fear sell\n\n⏰ Expires in 1 hour")
+        if not await _ask_approval(text, plan["usd"], timeout=3600):
+            await asyncio.to_thread(fear_sleeve.mark_day, "last_buy_day", today)
+            return
+        fresh = await asyncio.to_thread(_fear_plan, fg, today)   # the ✅ can be an hour old
+        if not fresh["usd"]:
+            await _say(f"😨 Fear sleeve: not bought — {fresh['why']}.")
+            return
+        drift = fresh["price"] / plan["price"] - 1
+        if abs(drift) > config.APPROVAL_MAX_DRIFT_PCT:
+            await asyncio.to_thread(fear_sleeve.mark_day, "last_buy_day", today)
+            await _say(f"😨 Fear sleeve: not bought — {base} moved {drift:+.1%} since the "
+                       f"prompt (limit ±{config.APPROVAL_MAX_DRIFT_PCT:.0%}).")
+            return
+        fresh["usd"] = min(fresh["usd"], plan["usd"])     # never more than you approved
+        await _fear_buy(fresh, fg, label, today, session)
+    finally:
+        _fear_asking = False
+
+
+async def _fear_buy(plan: dict, fg, label: str, today: str, session) -> None:
+    symbol = config.FEAR_SYMBOL
+    base = symbol.split("/")[0]
+    async with _fear_order_lock:
+        if not _trading_in(session):
+            logger.info("Fear buy of %s not placed — the bot was stopped", base)
+            return
+
+        def book(r: dict) -> None:
+            if r["success"]:
+                fear_sleeve.record_buy(r["btc_amount"], r["amount_usd"], day=today)
+
+        result = await _dispatch(
+            lambda: executor.fear_buy(exchange, symbol, plan["usd"], plan["price"],
+                                      guard=_guard(session)),
+            book)
+        if not result["success"] and result.get("submitted"):
+            # sent and refused (or its outcome unknown): not again today
+            await asyncio.to_thread(fear_sleeve.mark_day, "last_buy_day", today)
+    await _check_execution_health(result, symbol)
+    if not result["success"]:
+        if result.get("submitted") or plan["state"].get("last_note_day") != today:
+            await asyncio.to_thread(fear_sleeve.mark_day, "last_note_day", today)
+            await _say(f"⚠️ Fear sleeve: {base} buy failed — {result.get('error')}")
+        return
+    db.log_event("fear_trade", f"{symbol} BUY ${result['amount_usd']:.2f} (F&G {fg})",
+                 data={"symbol": symbol, "action": "buy", "usd": result["amount_usd"],
+                       "qty": result["btc_amount"], "price": result.get("fill_price"),
+                       "fear_greed": fg})
+    msg = (f"😨 Fear buy: {result['btc_amount']:.8g} {base} for ${result['amount_usd']:.2f} "
+           f"@ ${result.get('fill_price') or plan['price']:,.2f} — Fear & Greed {fg} ({label})")
+    pos = fear_sleeve.position(await asyncio.to_thread(_fear_state))
+    if pos and pos["qty"] > 0:
+        value = pos["qty"] * (result.get("fill_price") or plan["price"])
+        msg += (f"\nSleeve: {pos['qty']:.8g} {base}, cost ${pos['cost']:.2f} of "
+                f"${plan['budget']:.2f}, worth ${value:.2f} ({value / pos['cost'] - 1:+.1%})")
+    msg += "\nNo stop, no take-profit. /fear for status, /fear sell to sell."
+    await _say(msg)
+
+
+def _fear_status_text() -> str:
+    fg = md.get_fear_greed()
+    full = _core_portfolio()
+    try:
+        price = float(exchange.fetch_ticker(config.FEAR_SYMBOL)["last"])
+    except Exception:
+        price = None
+    return fear_sleeve.describe(_fear_state(), risk_settings.fear_budget(full["total_usd"]),
+                                risk_settings.fear_budget_label(),
+                                risk_settings.get("fear_daily"), fg.get("value"),
+                                fg.get("label", ""), price)
+
+
+async def _fear_sell_flow() -> None:
+    """/fear sell: everything the sleeve holds, after your ✅ — re-checked
+    then (the sleeve unchanged, the price within APPROVAL_MAX_DRIFT_PCT),
+    and never more than is free to sell."""
+    symbol = config.FEAR_SYMBOL
+    base = symbol.split("/")[0]
+    pos = fear_sleeve.position(await asyncio.to_thread(_fear_state))
+    if not pos or pos["qty"] <= 0:
+        await _say("😨 The fear sleeve holds nothing to sell.")
+        return
+    try:
+        price = float((await asyncio.to_thread(exchange.fetch_ticker, symbol))["last"])
+    except Exception as exc:
+        await _say(f"⚠️ Couldn't price {base}: {exc}")
+        return
+    value = pos["qty"] * price
+    pnl = value - pos["cost"]
+    text = (f"😨 SELL THE FEAR SLEEVE — CONFIRM\n\nSell {pos['qty']:.8g} {base} "
+            f"(~${value:.2f}) @ ~${price:,.2f}\nCost ${pos['cost']:.2f} → P&L "
+            f"{'+' if pnl >= 0 else '−'}${abs(pnl):.2f} ({value / pos['cost'] - 1:+.1%})\n\n"
+            f"⏰ Expires in 5 minutes")
+    if not await _ask_approval(text, value):
+        return
+    async with _fear_order_lock:
+        now = fear_sleeve.position(await asyncio.to_thread(_fear_state))
+        if not now or (now["qty"], now["cost"]) != (pos["qty"], pos["cost"]):
+            await _say("⚠️ Not sold — the fear sleeve changed while you decided. "
+                       "Send /fear sell again.")
+            return
+        try:
+            fresh = float((await asyncio.to_thread(exchange.fetch_ticker, symbol))["last"])
+            _, free = md.held(await asyncio.to_thread(exchange.fetch_balance), base)
+        except Exception as exc:
+            await _say(f"⚠️ Not sold — couldn't re-check price and balance: {exc}")
+            return
+        drift = fresh / price - 1
+        if abs(drift) > config.APPROVAL_MAX_DRIFT_PCT:
+            await _say(f"⚠️ Not sold — {base} moved {drift:+.1%} since the prompt "
+                       f"(limit ±{config.APPROVAL_MAX_DRIFT_PCT:.0%}). Send /fear sell again.")
+            return
+        qty = min(now["qty"], free)       # the core's stop locks its own coins, not these
+        booked = {"pnl": 0.0}
+
+        def book(r: dict) -> None:        # only what filled leaves the ledger
+            if r["success"]:
+                booked["pnl"] = fear_sleeve.record_sell(r["btc_amount"], r["amount_usd"])
+
+        # no guard: selling reduces risk, and works while the bot is stopped
+        result = await _dispatch(lambda: executor.fear_sell(exchange, symbol, qty, fresh), book)
+    await _check_execution_health(result, symbol)
+    if not result["success"]:
+        await _say(f"⚠️ Fear sleeve sell failed: {result.get('error')}")
+        return
+    pnl = booked["pnl"]
+    db.log_event("fear_trade", f"{symbol} SELL ${result['amount_usd']:.2f} (by you)",
+                 data={"symbol": symbol, "action": "sell", "usd": result["amount_usd"],
+                       "qty": result["btc_amount"], "pnl": round(pnl, 2)})
+    msg = (f"😨 Sold {result['btc_amount']:.8g} {base} for ${result['amount_usd']:.2f} — "
+           f"P&L {'+' if pnl >= 0 else '−'}${abs(pnl):.2f}")
+    if result.get("partial"):
+        msg += (f"\n⚠️ Only part filled: {now['qty'] - result['btc_amount']:.8g} {base} "
+                f"still held, still in the sleeve")
+    await _say(msg)
+
+
+async def cmd_fear(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/fear — the fear sleeve's status; /fear sell — sell it all (asks ✅)."""
+    if not _auth(update):
+        return
+    args = [a.lower() for a in (ctx.args or [])]
+    if args == ["sell"]:
+        _background(_fear_sell_flow())
+        return
+    if args:
+        await update.effective_message.reply_text(
+            "usage: /fear (status) or /fear sell. Settings: /risk fear_budget $60 "
+            "(or 30%), /risk fear_daily $5")
+        return
+    try:
+        text = await asyncio.to_thread(_fear_status_text)
+    except Exception as exc:
+        text = f"⚠️ Couldn't read the fear sleeve: {exc}"
+    await update.effective_message.reply_text(text)
+
+
 async def cmd_buy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/buy BTC 100 — buy $100 of BTC; /buy BTC 50% — half the portfolio;
     add stop 15 (your stop, 15% under) or nostop. Asks ✅ first."""
@@ -3298,6 +3555,7 @@ async def cmd_help(update: Update, _ctx: ContextTypes.DEFAULT_TYPE):
         "add stop 15 for your own stop 15% under, or nostop\n"
         "/universe — coins the bot may trade, and which it analysed last cycle\n"
         "/spec     — speculative sleeve: your own risky trades, own budget\n"
+        "/fear     — fear sleeve: buys BTC once a day in extreme fear, by rule\n"
         "/orders   — interrupted orders that keep trading off\n"
         "/analyze  — run an immediate analysis\n"
         "/history  — last 5 trades with outcomes\n"
@@ -3401,6 +3659,7 @@ def main():
         logger.error("Not starting: %s", refused)
         sys.exit(1)
     risk_settings.load()   # /risk overrides survive restarts
+    executor.reserved_qty = _fear_reserved   # the core's stops never cover these
     # Every order is journaled in the database before its first side effect;
     # interrupted ones are settled before trading starts (_settle_orders).
     executor.JOURNAL = order_journal.DbJournal()
@@ -3439,6 +3698,7 @@ def main():
     tg_app.add_handler(CommandHandler("risk",      cmd_risk))
     tg_app.add_handler(CommandHandler("universe",  cmd_universe))
     tg_app.add_handler(CommandHandler("spec",      cmd_spec))
+    tg_app.add_handler(CommandHandler("fear",      cmd_fear))
     tg_app.add_handler(CommandHandler("orders",    cmd_orders))
     tg_app.add_handler(CommandHandler("buy",       cmd_buy))
     tg_app.add_handler(CommandHandler("help",      cmd_help))

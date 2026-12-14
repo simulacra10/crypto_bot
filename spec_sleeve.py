@@ -134,12 +134,13 @@ def room(budget: float, state: dict) -> float:
     return max(0.0, budget - open_cost(state) + min(0.0, state.get("realised_pnl", 0.0)))
 
 
-def core_view(full: dict, state: dict) -> dict:
+def core_view(full: dict, state: dict, sleeve: str = "spec") -> dict:
     """
     The portfolio as the CORE strategy and its circuit breakers should see
-    it: spec holdings removed (only the ledger qty — any coins of that kind
-    you hold outside the sleeve stay core), and spec P&L taken out of the
-    total. Adds full["spec"] with the sleeve's own numbers.
+    it: a sleeve's holdings removed (only the ledger qty — any coins of that
+    kind you hold outside the sleeve stay core), and its P&L taken out of
+    the total. Adds full[sleeve] with the sleeve's own numbers. Apply once
+    per sleeve (spec, then fear): "gross_total_usd" stays the whole account.
     """
     holdings = {b: dict(h) for b, h in full["holdings"].items()}
     spec_value = 0.0
@@ -168,10 +169,10 @@ def core_view(full: dict, state: dict) -> dict:
         "total_usd": round(core_total, 2),
         "total_crypto_usd": round(core_crypto, 2),
         "crypto_alloc_pct": round(core_crypto / core_total * 100, 1) if core_total > 0 else 0,
-        "spec": {"value": round(spec_value, 2), "open_cost": round(cost, 2),
+        sleeve: {"value": round(spec_value, 2), "open_cost": round(cost, 2),
                  "realised_pnl": round(realised, 2), "pnl": round(pnl, 2),
                  "positions": len(state["positions"])},
-        "gross_total_usd": full["total_usd"],
+        "gross_total_usd": full.get("gross_total_usd", full["total_usd"]),
     }
 
 

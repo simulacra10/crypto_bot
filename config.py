@@ -264,7 +264,24 @@ RISK_CEILINGS = {
     "max_crypto_pct":     0.90,   # total crypto allocation
     "coin_max_alloc_pct": 0.60,   # any one coin's share of the portfolio
     "spec_budget_pct":    0.25,   # spec sleeve, as a share of the core portfolio
+    "fear_budget_pct":    0.50,   # fear sleeve, as a share of the core portfolio
+    "fear_daily_usd":     30.0,   # fear sleeve, bought per day
 }
+
+# ── Fear sleeve (/fear, fear_sleeve.py) ───────────────────────────────────
+# Contrarian accumulation, by rule (no Claude): while the Crypto Fear & Greed
+# index is under FEAR_BUY_BELOW, buy fear_daily of FEAR_SYMBOL once a UTC day
+# until the sleeve's budget is spent. No stop and no take-profit — it sells
+# only when you say (/fear sell). Its coins are kept out of the core book, so
+# the bot's stops, take-profit and trims never touch them. Off until you set
+# a budget: /risk fear_budget $60   or   /risk fear_budget 30%
+# History (alternative.me F&G vs BTC, 2018-02 → 2026-12): buying under 20 got
+# a better average price than buying every day in each era, but was more
+# often down than up 3–6 months later (median −6% at 180 days), and every
+# exit tried — +1.5%, +30%, F&G back over 60 or 75 — gave most of the gain back.
+FEAR_SYMBOL    = "BTC/USDT"
+FEAR_BUY_BELOW = 20      # F&G 0–100; alternative.me calls under 25 "extreme fear"
+FEAR_DAILY_USD = 5.0     # default for /risk fear_daily
 
 # ── Speculative sleeve (/spec, spec_sleeve.py) ────────────────────────────
 # A ring-fenced budget for trades YOU choose (risky / unlisted coins). Off

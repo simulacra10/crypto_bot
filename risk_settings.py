@@ -66,6 +66,8 @@ GLOBAL: dict[str, Setting] = {s.name: s for s in (
     Setting("drawdown_halt", "pct", _c("DRAWDOWN_HALT_PCT"), lambda: 0.02,
             _c("DRAWDOWN_HALT_PCT"), "halt at this drawdown from the session peak",
             above_hi="circuit breakers can only be tightened from chat"),
+    Setting("fear_daily", "usd", _c("FEAR_DAILY_USD"), lambda: 1.0,
+            _ceil("fear_daily_usd"), "fear sleeve: BTC bought per day in extreme fear (/fear)"),
 )}
 
 # Per coin: "/risk ETH max_trade 8". Defaults come from the coin's config.
@@ -101,22 +103,25 @@ def coin_value(base: str, name: str, configured: float) -> float:
     return _clamp(s, configured if v is None else v)
 
 
-# ── Spec sleeve budget: "$20" (fixed) or "10%" (of the core portfolio) ─────
+# ── Sleeve budgets: "$20" (fixed) or "10%" (of the core portfolio) ─────────
+# spec: the speculative sleeve (/spec); fear: the fear sleeve (/fear).
 
+SLEEVES = ("spec", "fear")
 SPEC_KEYS = ("spec_budget_usd", "spec_budget_pct")
+BUDGET_KEYS = tuple(f"{s}_budget_{u}" for s in SLEEVES for u in ("usd", "pct"))
 
 
-def spec_budget(core_value: float) -> float:
+def sleeve_budget(sleeve: str, core_value: float) -> float:
     """
-    Effective spec budget in dollars. A percent budget is measured against
-    the core portfolio (so it shrinks after core losses and grows after
-    gains); a dollar budget is fixed. Either way it never exceeds
-    RISK_CEILINGS["spec_budget_pct"] of the core portfolio. 0 = sleeve off.
+    Effective budget of a sleeve in dollars. A percent budget is measured
+    against the core portfolio (so it shrinks after core losses and grows
+    after gains); a dollar budget is fixed. Either way it never exceeds
+    RISK_CEILINGS[f"{sleeve}_budget_pct"] of the core portfolio. 0 = off.
     """
     with _lock:
-        usd = _overrides.get("spec_budget_usd")
-        pct = _overrides.get("spec_budget_pct")
-    ceiling = config.RISK_CEILINGS["spec_budget_pct"] * max(core_value, 0.0)
+        usd = _overrides.get(f"{sleeve}_budget_usd")
+        pct = _overrides.get(f"{sleeve}_budget_pct")
+    ceiling = config.RISK_CEILINGS[f"{sleeve}_budget_pct"] * max(core_value, 0.0)
     if pct is not None:
         budget = pct * max(core_value, 0.0)
     else:
@@ -124,31 +129,55 @@ def spec_budget(core_value: float) -> float:
     return max(0.0, min(budget, ceiling))
 
 
-def spec_budget_label() -> str:
+def sleeve_budget_label(sleeve: str) -> str:
     with _lock:
-        usd = _overrides.get("spec_budget_usd")
-        pct = _overrides.get("spec_budget_pct")
+        usd = _overrides.get(f"{sleeve}_budget_usd")
+        pct = _overrides.get(f"{sleeve}_budget_pct")
     if pct is not None:
         return f"{pct * 100:g}% of portfolio"
     return f"${usd:,.2f}" if usd else "off"
 
 
-def _set_spec_budget(raw: str) -> tuple[str, str, str]:
+def spec_budget(core_value: float) -> float:
+    return sleeve_budget("spec", core_value)
+
+
+def spec_budget_label() -> str:
+    return sleeve_budget_label("spec")
+
+
+def fear_budget(core_value: float) -> float:
+    return sleeve_budget("fear", core_value)
+
+
+def fear_budget_label() -> str:
+    return sleeve_budget_label("fear")
+
+
+def _sleeve_of(args: list[str]) -> str | None:
+    """'spec' for ['spec_budget'], 'fear' for ['fear_budget'], else None."""
+    if len(args) == 1 and args[0].endswith("_budget") and args[0][:-7] in SLEEVES:
+        return args[0][:-7]
+    return None
+
+
+def _set_sleeve_budget(sleeve: str, raw: str) -> tuple[str, str, str]:
+    name = f"{sleeve}_budget"
     text = raw.strip().replace(",", "")
-    old = spec_budget_label()
+    old = sleeve_budget_label(sleeve)
     try:
         if text.endswith("%"):
             v = float(text[:-1]) / 100.0
-            cap = config.RISK_CEILINGS["spec_budget_pct"]
+            cap = config.RISK_CEILINGS[f"{sleeve}_budget_pct"]
             if not 0 <= v <= cap + 1e-9:
-                raise ValueError(f"spec_budget must be between 0% and {cap * 100:g}% "
+                raise ValueError(f"{name} must be between 0% and {cap * 100:g}% "
                                  f"(ceiling set in config.RISK_CEILINGS)")
-            new = {"spec_budget_pct": v}
+            new = {f"{sleeve}_budget_pct": v}
         elif text.startswith("$") or text.endswith("$"):
             v = float(text.strip("$"))
             if v < 0:
-                raise ValueError("spec_budget can't be negative")
-            new = {"spec_budget_usd": v}
+                raise ValueError(f"{name} can't be negative")
+            new = {f"{sleeve}_budget_usd": v}
         else:
             raise ValueError("say $20 (fixed dollars) or 10% (of the portfolio)")
     except ValueError as exc:
@@ -156,11 +185,15 @@ def _set_spec_budget(raw: str) -> tuple[str, str, str]:
             raise ValueError(f"'{raw}' isn't a number")
         raise
     with _lock:
-        for k in SPEC_KEYS:
-            _overrides.pop(k, None)
+        for u in ("usd", "pct"):
+            _overrides.pop(f"{sleeve}_budget_{u}", None)
         _overrides.update(new)
     _save()
-    return "spec_budget", old, spec_budget_label()
+    return name, old, sleeve_budget_label(sleeve)
+
+
+def _set_spec_budget(raw: str) -> tuple[str, str, str]:
+    return _set_sleeve_budget("spec", raw)
 
 
 # ── Persistence ────────────────────────────────────────────────────────────
@@ -189,7 +222,7 @@ def _save() -> None:
 
 
 def _known(key: str) -> bool:
-    if key in SPEC_KEYS:
+    if key in BUDGET_KEYS:
         return True
     if "." in key:
         return key.split(".", 1)[1] in COIN
@@ -244,8 +277,9 @@ def set_value(args: list[str], raw: str) -> tuple[str, str, str]:
     silently clamped) so you always know what took effect.
     Returns (label, old, new) formatted for display.
     """
-    if args == ["spec_budget"]:
-        return _set_spec_budget(raw)
+    sleeve = _sleeve_of(args)
+    if sleeve:
+        return _set_sleeve_budget(sleeve, raw)
     key, s, label = _resolve(args)
     v = _parse(s, raw)
     lo, hi = s.lo(), s.hi()
@@ -265,10 +299,11 @@ def reset(args: list[str] | None = None) -> str:
         if not args:
             _overrides.clear()
             label = "all settings"
-        elif args == ["spec_budget"]:
-            for k in SPEC_KEYS:
-                _overrides.pop(k, None)
-            label = "spec_budget"
+        elif _sleeve_of(args):
+            sleeve = _sleeve_of(args)
+            for u in ("usd", "pct"):
+                _overrides.pop(f"{sleeve}_budget_{u}", None)
+            label = f"{sleeve}_budget"
         else:
             key, _, label = _resolve(args)
             _overrides.pop(key, None)
@@ -298,10 +333,13 @@ def describe(coins: list[str]) -> str:
         for s in COIN.values():
             configured = _clamp(s, _coin_configured(base, s.name))
             out.append(line(f"{base} {s.name}", s, current(f"{base}.{s.name}"), configured))
-    cap = config.RISK_CEILINGS["spec_budget_pct"]
-    out += ["", f"{'spec_budget':<18} {spec_budget_label():>9}   "
-                f"$ or %, at most {cap * 100:g}% of the portfolio  · speculative sleeve (/spec)"]
+    out.append("")
+    for sleeve, what in (("spec", "speculative sleeve (/spec)"),
+                         ("fear", "fear sleeve: buys BTC in extreme fear (/fear)")):
+        cap = config.RISK_CEILINGS[f"{sleeve}_budget_pct"]
+        out.append(f"{sleeve + '_budget':<18} {sleeve_budget_label(sleeve):>9}   "
+                   f"$ or %, at most {cap * 100:g}% of the portfolio  · {what}")
     out += ["", "Change:  /risk max_trade 12   ·   /risk ETH max_alloc 20",
-            "         /risk spec_budget $20   ·   /risk spec_budget 10%",
+            "         /risk spec_budget $20   ·   /risk fear_budget 30%",
             "Reset:   /risk reset max_trade   ·   /risk reset"]
     return "\n".join(out)

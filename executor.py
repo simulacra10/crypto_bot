@@ -595,11 +595,29 @@ def _note_cover(cid: str, result: dict, cover: dict | None, strict: bool = False
         logger.warning("Couldn't journal the stop for order %s: %s", cid, exc)
 
 
+def _no_reserve(base: str) -> float:
+    return 0.0
+
+
+# Coins of a kind held outside the bot's stop-protected books — the fear
+# sleeve's (main sets this at startup from its ledger). The bot's stops are
+# never sized to cover them.
+reserved_qty = _no_reserve
+
+
 def _held_total(exchange, base: str) -> float | None:
+    """What's held of `base` that a stop may cover: the balance, less coins
+    another book holds (reserved_qty)."""
     try:
-        return float((exchange.fetch_balance().get(base) or {}).get("total") or 0)
+        total = float((exchange.fetch_balance().get(base) or {}).get("total") or 0)
     except Exception:
         return None
+    try:
+        reserved = float(reserved_qty(base) or 0.0)
+    except Exception as exc:
+        logger.warning("Couldn't read the coins held outside the core for %s: %s", base, exc)
+        reserved = 0.0
+    return max(0.0, total - reserved)
 
 
 def is_bot_order(order: dict) -> bool:
@@ -1033,6 +1051,97 @@ def spec_buy(exchange: ccxt.binance, symbol: str, usd: float, price: float,
     else:
         result["stop_protected"] = True   # no stop was asked for — nothing missing
     result["protected"] = result["stop_protected"]
+    return result
+
+
+def fear_buy(exchange: ccxt.binance, symbol: str, usd: float, price: float,
+             guard=None) -> dict:
+    """
+    Fear-sleeve buy (fear_sleeve.py): market-buy `usd` of `symbol` by quote
+    amount, journaled to the fear ledger. No stop, by design — so the
+    result is protected (nothing owed) and recovery books it with none.
+    """
+    base = symbol.split("/")[0]
+    result = {"action": "buy", "amount_usd": 0.0, "btc_amount": 0.0, "order": None,
+              "success": False, "error": None, "submitted": False, "fear": True}
+    floor = _min_notional(exchange, symbol)
+    if usd < floor:
+        result["error"] = f"${usd:.2f} is below the {symbol} minimum of ${floor:.2f}"
+        return result
+    try:
+        result["submitted"] = True
+        filled, cost, order, cid = _market_buy(exchange, symbol, usd, price, guard,
+                                               book="fear")
+    except Exception as e:
+        result["error"] = str(e)
+        if isinstance(e, NOT_SENT):
+            result["submitted"] = False
+        if isinstance(e, OrderOutcomeUnknown):
+            result["outcome_unknown"] = e.cid
+        logger.error("Fear buy %s failed: %s", symbol, e)
+        return result
+    fill_price = cost / filled if filled else price
+    result.update(success=True, amount_usd=cost, btc_amount=filled, order=order,
+                  fill_price=fill_price, journal_id=cid, protected=True,
+                  stop_protected=True)
+    logger.info("FEAR BUY %.8g %s for $%.2f @ $%.2f", filled, base, cost, fill_price)
+    return result
+
+
+def fear_sell(exchange: ccxt.binance, symbol: str, qty: float, price: float,
+              guard=None) -> dict:
+    """
+    Sell `qty` of the fear sleeve's coins at market. Unlike take_profit_sell
+    it leaves resting orders alone: the stop on this coin is the core book's,
+    over the core's coins, and the sleeve's coins aren't under any order.
+    Journaled to the fear ledger with no stop owed after it.
+    """
+    base = symbol.split("/")[0]
+    result = {"action": "sell", "amount_usd": 0.0, "btc_amount": 0.0, "order": None,
+              "success": False, "error": None, "submitted": False, "fear": True}
+    qty = _amount_to_precision(exchange, symbol, qty)
+    min_qty = (exchange.markets.get(symbol, {})
+               .get("limits", {}).get("amount", {}).get("min") or 0)
+    if qty <= 0 or qty < min_qty:
+        result["error"] = f"{qty:.8g} {base} is below the {symbol} minimum of {min_qty}"
+        return result
+    floor = _min_notional(exchange, symbol)
+    if qty * price < floor:
+        result["error"] = (f"${qty * price:.2f} of {base} is below the {symbol} minimum "
+                           f"of ${floor:.2f}")
+        return result
+    try:
+        cid = _begin(symbol, "sell", guard, qty=qty, price=price, book="fear", protect=[],
+                     needs_stop=False, position_qty=qty)
+    except Exception as e:                       # nothing was sent
+        result["error"] = str(e)
+        logger.error("Fear sell %s not sent: %s", symbol, e)
+        return result
+    result["submitted"] = True
+    try:
+        order = _submit(exchange, symbol, "sell", cid,
+                        lambda p: exchange.create_market_sell_order(symbol, qty, p), guard)
+    except OrderOutcomeUnknown as e:             # the entry stays for recovery
+        result.update(error=str(e), outcome_unknown=e.cid)
+        logger.error("Fear sell %s: outcome unknown: %s", symbol, e)
+        return result
+    except Exception as e:
+        _end(cid)
+        result["error"] = str(e)
+        if isinstance(e, NOT_SENT):
+            result["submitted"] = False
+        logger.error("Fear sell %s failed: %s", symbol, e)
+        return result
+    filled = _filled_qty(order)
+    if filled <= 0:
+        _end(cid)
+        result["error"] = f"the sell didn't fill (status {order.get('status')})"
+        return result
+    proceeds = float(order.get("cost") or filled * price)
+    result.update(success=True, amount_usd=proceeds, btc_amount=filled, order=order,
+                  journal_id=cid, protected=True, stop_protected=True,
+                  partial=filled < qty * (1 - 1e-6))
+    logger.info("FEAR SELL %.8g %s for $%.2f", filled, base, proceeds)
     return result
 
 

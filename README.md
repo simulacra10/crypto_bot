@@ -288,6 +288,7 @@ Dashboard repo: [crypto_bot_dashboard](https://github.com/dineshstack/crypto_bot
 | `/universe` | The coins the bot may trade, any dropped at startup and why, and which coins the last cycle analysed (anchor, held or top 3) with their momentum scores |
 | `/spec` | Speculative sleeve: status, open (`/spec PEPE 8`), close, suggestions, reset (see [The speculative sleeve](#the-speculative-sleeve)) |
 | `/buy` | Buy a universe coin at the size you choose (see [Buying by hand](#buying-by-hand)) |
+| `/fear` | Fear sleeve: buys BTC once a day in extreme fear, by rule; `/fear sell` to sell it (see [The fear sleeve](#the-fear-sleeve)) |
 
 ### Advisory
 | Command | Description |
@@ -513,6 +514,26 @@ For the coins the bot trades (the universe), at a size you choose:
 ```
 
 It shows the spend, the stop and the take-profit, and buys only on your ✅, after re-checking the price (±2%), the caps and that the bot is still trading. The bot's sizing and per-trade maximum don't apply; the exchange minimum, your USDT, the coin's and total crypto's allocation caps and the position limit do. The stop covers your whole position in the coin. It becomes part of the bot's position: the take-profit sells all of it once it's `TAKE_PROFIT_PCT` over its average entry (checked at each analysis), and a later buy by the bot replaces your stop with its usual one. Manual buys aren't counted as the strategy's trades (Kelly, the loss streak and Claude's trade history stay the bot's own).
+
+### The fear sleeve
+
+A contrarian rule, run by code rather than Claude: while the [Crypto Fear & Greed index](https://alternative.me/crypto/fear-and-greed-index/) is **under 20**, the bot buys a fixed amount of BTC **once a day** (UTC) until the sleeve's budget is spent. It never sells on its own.
+
+```text
+/risk fear_budget $60               turn it on with a budget (or 30% of the portfolio; at most 50%)
+/risk fear_daily $5                 how much it buys a day (default $5)
+/fear                               Fear & Greed today, what's held, cost, value, room left
+/fear sell                          sell everything the sleeve holds (asks ✅ first)
+/risk reset fear_budget             turn it off (what it holds stays in the sleeve)
+```
+
+- **When:** it checks at each analysis (every 4 hours) and buys at most once a UTC day. The amount is cut to the room left in the budget, or to your free USDT less $0.50, as long as that's above the exchange minimum.
+- **No approval in paper trading.** It buys and tells you in Telegram. In live trading, each buy asks ✅ in the background (the analysis doesn't wait); a no, or no answer within the hour, skips the day.
+- **No stop-loss and no take-profit, by design.** The budget is the limit: the sleeve never holds more than that at cost. Selling is up to you.
+- **Kept apart from the bot's own BTC.** Its coins and P&L are taken out of the portfolio the strategy and the circuit breakers see (like `/spec`), so the bot's stop, take-profit, trims and allocation caps never touch them, and a fall in them can't halt the main strategy. The bot's stops are never sized over the sleeve's coins.
+- It runs only while the bot is trading: `/stop` or a circuit-breaker halt pauses it too. `/fear sell` works either way.
+
+Why this shape: on daily Fear & Greed and BTC prices from February 2018 to December 2026, $10 bought on each day under 20 and held got a better average price than $10 bought every day, in each era (2018–19, 2020–21, 2022–23, 2024–26). But it was more often down than up 3–6 months later (median −6% after 180 days), and every exit tried gave most of the gain back: selling at +1.5%, at +30%, or when the index recovered past 60 or 75. Fear can also last for months while prices keep falling, as in 2018, 2022 and most of 2026. Treat it as a way to get a better average price on BTC you mean to hold for a long time, not as a trade.
 
 ### The speculative sleeve
 
