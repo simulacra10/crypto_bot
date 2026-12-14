@@ -18,6 +18,8 @@ from datetime import datetime, timezone
 
 import requests
 
+import config
+
 logger = logging.getLogger(__name__)
 
 REQUEST_TIMEOUT = 15
@@ -74,6 +76,8 @@ def _get_binance_large_trades() -> dict:
         "buy_volume_usd": 0, "sell_volume_usd": 0,
         "net_flow": "neutral",
     }
+    if not config.BINANCE_COM_DATA:
+        return result   # binance.com's order flow; its thresholds don't fit Binance.US
 
     try:
         r = requests.get(

@@ -88,7 +88,7 @@ class Analyze(unittest.TestCase):
         self.assertNotIn("Bitcoin trading", self.calls["decision"][0])
         _, market = self.calls["market"]
         self.assertIn("123,456.0 ETH", market)
-        self.assertIn("N/A (no Binance futures market)", market)
+        self.assertRegex(market, r"Open Interest: N/A \(no .*futures")
 
     def test_eth_decision_uses_eth_limits_and_whole_portfolio_allocation(self):
         decision = self.run_for("ETH/USDT", 3000.0, coin_amt=0.01, total=300.0)   # $30 of $300

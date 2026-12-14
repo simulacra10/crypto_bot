@@ -23,6 +23,8 @@ import logging
 import time
 from collections import deque
 from dataclasses import dataclass, field
+
+import config
 logger = logging.getLogger(__name__)
 
 # ── Detection thresholds ────────────────────────────────────────────────────
@@ -37,7 +39,8 @@ PRICE_HISTORY_MAXLEN = 600      # 10 min of per-second prices
 # ── WebSocket URLs ──────────────────────────────────────────────────────────
 
 SPOT_WS = "wss://stream.binance.com:9443/stream"
-FUTURES_WS = "wss://fstream.binance.com/stream"
+SPOT_WS_BY_EXCHANGE = {"binance": SPOT_WS, "binanceus": "wss://stream.binance.us:9443/stream"}
+FUTURES_WS = "wss://fstream.binance.com/stream"   # binance.com only (liquidations)
 
 DEFAULT_SYMBOLS = ["btcusdt", "ethusdt"]
 
@@ -564,10 +567,11 @@ def _open_connections(symbols: list[str]) -> list:
         ss = _get_sym(sym)
         if not ss._current_1m_start:
             ss._current_1m_start = time.time()
-    _conn_tasks = [
-        asyncio.create_task(_connect_stream(SPOT_WS, spot_streams(symbols), "spot")),
-        asyncio.create_task(_connect_stream(FUTURES_WS, futures_streams(symbols), "futures")),
-    ]
+    _conn_tasks = [asyncio.create_task(_connect_stream(
+        SPOT_WS_BY_EXCHANGE[config.EXCHANGE], spot_streams(symbols), "spot"))]
+    if config.BINANCE_COM_DATA:     # Binance.US has no futures, so no liquidations
+        _conn_tasks.append(asyncio.create_task(
+            _connect_stream(FUTURES_WS, futures_streams(symbols), "futures")))
     _subscribed = list(symbols)
     return _conn_tasks
 

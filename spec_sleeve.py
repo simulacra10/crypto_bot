@@ -249,7 +249,7 @@ def check_open(exchange, base: str, usd: float, stop_pct: float | None,
         exchange.load_markets()
     market = exchange.markets.get(symbol)
     if not market or not market.get("spot", True) or market.get("active") is False:
-        raise ValueError(f"{symbol} isn't a trading Binance spot pair")
+        raise ValueError(f"{symbol} isn't a trading {config.EXCHANGE_NAME} spot pair")
 
     budget = risk_settings.spec_budget(core_value)
     if budget <= 0:

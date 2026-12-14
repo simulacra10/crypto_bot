@@ -122,24 +122,24 @@ def prefilter(exchange, base: str, cg_price: float | None,
         exchange.load_markets()
     market = exchange.markets.get(symbol)
     if not market or not market.get("spot", True) or market.get("active") is False:
-        return "no trading Binance USDT pair"
+        return f"no trading {config.EXCHANGE_NAME} USDT pair"
 
     ticker = exchange.fetch_ticker(symbol)
     price = float(ticker.get("last") or 0)
     qv = float(ticker.get("quoteVolume") or 0)
     if qv < config.SPEC_SUGGEST_MIN_VOLUME_USD:
-        return f"Binance 24h volume ${qv:,.0f} below ${config.SPEC_SUGGEST_MIN_VOLUME_USD:,.0f}"
+        return f"{config.EXCHANGE_NAME} 24h volume ${qv:,.0f} below ${config.SPEC_SUGGEST_MIN_VOLUME_USD:,.0f}"
     if not cg_price or price <= 0 or \
             abs(price / cg_price - 1) > config.SPEC_SUGGEST_PRICE_MATCH_PCT:
-        return (f"CoinGecko price ${cg_price or 0:,.8g} doesn't match Binance ${price:,.8g} "
+        return (f"CoinGecko price ${cg_price or 0:,.8g} doesn't match {config.EXCHANGE_NAME} ${price:,.8g} "
                 f"— probably a different token with the same ticker")
 
     first = exchange.fetch_ohlcv(symbol, "1d", since=1_500_000_000_000, limit=1)
     if not first:
-        return "no Binance trading history"
+        return f"no {config.EXCHANGE_NAME} trading history"
     age_days = ((now or time.time()) * 1000 - first[0][0]) / (DAY * 1000)
     if age_days < config.SPEC_SUGGEST_MIN_AGE_DAYS:
-        return f"only {age_days:.0f} days of Binance history (< {config.SPEC_SUGGEST_MIN_AGE_DAYS})"
+        return f"only {age_days:.0f} days of {config.EXCHANGE_NAME} history (< {config.SPEC_SUGGEST_MIN_AGE_DAYS})"
     return None
 
 

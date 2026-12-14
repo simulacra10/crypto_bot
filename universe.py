@@ -68,7 +68,7 @@ def check(exchange, symbol: str, quote_volume: float | None) -> str | None:
     market = exchange.markets.get(symbol)
     if not market:
         return ("not listed on the testnet (it only lists some pairs)" if config.TESTNET
-                else "not listed on Binance")
+                else f"not listed on {config.EXCHANGE_NAME}")
     if not market.get("spot", True) or market.get("active") is False:
         return "listed but not trading"
     limits = market.get("limits") or {}
@@ -80,9 +80,16 @@ def check(exchange, symbol: str, quote_volume: float | None) -> str | None:
     if not config.TESTNET:
         qv = float(quote_volume or 0)
         if qv < config.UNIVERSE_MIN_QUOTE_VOLUME_USD:
-            return (f"24h volume ${qv / 1e6:,.1f}M below "
-                    f"${config.UNIVERSE_MIN_QUOTE_VOLUME_USD / 1e6:,.0f}M")
+            return (f"24h volume {_usd(qv)} below "
+                    f"{_usd(config.UNIVERSE_MIN_QUOTE_VOLUME_USD)}")
     return None
+
+
+def _usd(x: float) -> str:
+    """$20M, $0.5M, $1.2k — volumes on Binance.US run far below binance.com's."""
+    if x >= 1e6:
+        return f"${x / 1e6:,.1f}M".replace(".0M", "M")
+    return f"${x / 1e3:,.1f}k".replace(".0k", "k") if x >= 1e3 else f"${x:,.0f}"
 
 
 def validate(exchange) -> Validation:
@@ -92,8 +99,11 @@ def validate(exchange) -> Validation:
     symbols = configured()
     volumes: dict[str, float] = {}
     if not config.TESTNET:
+        # only listed pairs: one unlisted coin (TON on Binance.US) fails the
+        # whole batch, which used to skip the volume check for every coin
+        listed = [s for s in symbols if s in exchange.markets]
         try:
-            tickers = exchange.fetch_tickers(symbols)
+            tickers = exchange.fetch_tickers(listed) if listed else {}
             volumes = {s: float(t.get("quoteVolume") or 0) for s, t in tickers.items()}
         except Exception as exc:
             # don't drop the whole universe because one batched call failed

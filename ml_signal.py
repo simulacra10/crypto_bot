@@ -27,6 +27,8 @@ import joblib
 import numpy as np
 import pandas as pd
 import requests
+
+import config
 from ta.momentum import RSIIndicator, StochRSIIndicator
 from ta.trend import SMAIndicator, MACD, EMAIndicator
 from ta.volatility import BollingerBands, AverageTrueRange
@@ -576,10 +578,10 @@ def train_model(exchange, cutoff_months: int = 0, regime_method: str = "auto",
 
     logger.info("ML v2: === TRAINING PIPELINE START ===")
 
-    # ── 1. Fetch multi-timeframe data (always from real Binance — testnet has no history) ──
-    logger.info("ML v2: Fetching 5000+ candles across 3 timeframes...")
-    import ccxt
-    data_exchange = ccxt.binance({"enableRateLimit": True, "options": {"defaultType": "spot"}})
+    # ── 1. Fetch multi-timeframe data (always the production exchange — testnet has no history) ──
+    logger.info("ML v2: Fetching 5000+ candles across 3 timeframes from %s...", config.EXCHANGE_NAME)
+    import market_data
+    data_exchange = market_data.public_exchange()
     # 3 years of history: long holdouts previously starved the training set
     # (a 9-month cutoff on 8000 candles left 1,318 samples → junk model)
     df_1h = fetch_ohlcv_paginated(data_exchange, "BTC/USDT", "1h", total_candles=26280)
@@ -925,6 +927,7 @@ def train_model(exchange, cutoff_months: int = 0, regime_method: str = "auto",
         "threshold_details": thresholds,
         "cutoff_months": cutoff_months,
         "regime_method": regime_method,
+        "exchange": config.EXCHANGE,     # its volume features fit this exchange only
     }
     joblib.dump(meta, meta_path)
 
@@ -959,10 +962,8 @@ def _market_data_exchange():
     """
     global _DATA_EXCHANGE
     if _DATA_EXCHANGE is None:
-        import ccxt
-        _DATA_EXCHANGE = ccxt.binance(
-            {"enableRateLimit": True, "options": {"defaultType": "spot"}}
-        )
+        import market_data
+        _DATA_EXCHANGE = market_data.public_exchange()
     return _DATA_EXCHANGE
 
 
@@ -978,6 +979,12 @@ def _load_model(model_path=None, meta_path=None):
     except Exception as exc:
         logger.error("ML v2: Load failed: %s", exc)
         return None, None
+
+
+def trained_on(meta: dict) -> str:
+    """Exchange a model was trained on (models from before this was
+    recorded came from binance.com)."""
+    return (meta or {}).get("exchange", "binance")
 
 
 def has_model_for(symbol: str | None) -> bool:
@@ -1004,6 +1011,12 @@ def predict(exchange, symbol: str = MODEL_SYMBOL) -> dict:
 
     ensemble, meta = _load_model()
     if ensemble is None:
+        return result
+    if trained_on(meta) != config.EXCHANGE:
+        # binance.com volume runs ~100x Binance.US's: its features would be
+        # off-distribution. No signal until should_retrain() retrains it here.
+        logger.info("ML: model trained on %s, trading on %s — no ML signal until retrained",
+                    trained_on(meta), config.EXCHANGE)
         return result
 
     try:
@@ -1227,6 +1240,10 @@ def should_retrain() -> bool:
         return True
     _, meta = _load_model()
     if not meta or "trained_at" not in meta:
+        return True
+    if trained_on(meta) != config.EXCHANGE:
+        logger.info("ML v2: model is from %s, trading on %s — retraining",
+                    trained_on(meta), config.EXCHANGE)
         return True
 
     # Check concept drift — emergency retrain

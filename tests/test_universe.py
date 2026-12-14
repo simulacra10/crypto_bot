@@ -65,8 +65,8 @@ class Validate(unittest.TestCase):
             p.stop()
 
     def test_live_drops_each_bad_coin_with_its_reason(self):
-        ex = Ex(self.markets, volumes={"DOGE/USDT": 3e6})
-        with mock.patch.object(config, "TESTNET", False):
+        ex = Ex(self.markets, volumes={"DOGE/USDT": 3e6})      # under $20M
+        with mock.patch.multiple(config, TESTNET=False, UNIVERSE_MIN_QUOTE_VOLUME_USD=20e6):
             v = universe.validate(ex)
         self.assertEqual(v.tradable, ["BTC/USDT", "ETH/USDT", "SOL/USDT"])
         self.assertIn("volume", v.dropped["DOGE/USDT"])
@@ -74,7 +74,7 @@ class Validate(unittest.TestCase):
         self.assertIn("stablecoin", v.dropped["USDC/USDT"])
         self.assertIn("stablecoin", v.dropped["FDUSD/USDT"])
         self.assertIn("minimum order $50", v.dropped["PEPE/USDT"])
-        self.assertEqual(v.dropped["XYZ/USDT"], "not listed on Binance")
+        self.assertEqual(v.dropped["XYZ/USDT"], f"not listed on {config.EXCHANGE_NAME}")
         self.assertEqual(universe.tradable(), v.tradable)
 
     def test_testnet_skips_volume_and_explains_missing_pairs(self):

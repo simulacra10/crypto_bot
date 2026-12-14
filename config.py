@@ -49,7 +49,21 @@ COINGECKO_API_KEY = os.getenv("COINGECKO_API_KEY", "")
 # LunarCrush — social sentiment intelligence (lunarcrush.com/developers)
 LUNARCRUSH_API_KEY = os.getenv("LUNARCRUSH_API_KEY", "")
 
-# Exchange
+# Exchange — built for "binanceus" (Binance.US). "binance" (binance.com)
+# still works where binance.com serves you; it and its testnet refuse the US.
+EXCHANGES = {"binance": "Binance", "binanceus": "Binance.US"}
+EXCHANGE = os.getenv("EXCHANGE", "binanceus").strip().lower()
+if EXCHANGE not in EXCHANGES:
+    raise ValueError(f"EXCHANGE={EXCHANGE!r} — use one of: {', '.join(EXCHANGES)}")
+EXCHANGE_NAME = EXCHANGES[EXCHANGE]
+# binance.com-only data: futures (funding, open interest, long/short,
+# liquidations) and the market-wide whale / flow reads. Binance.US has no
+# futures, and binance.com blocks the US — so on Binance.US these show N/A.
+BINANCE_COM_DATA = EXCHANGE == "binance"
+# Binance.US has no testnet (ccxt's sandbox for it is binance.com's, which
+# blocks the US): TESTNET=true with EXCHANGE=binanceus refuses to start.
+TESTNET_AVAILABLE = EXCHANGE == "binance"
+
 TESTNET = os.getenv("TESTNET", "true").lower() == "true"
 SYMBOL  = "BTC/USDT"
 
@@ -68,7 +82,9 @@ UNIVERSE = [
     "BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "BNB/USDT",
     "DOGE/USDT", "ADA/USDT", "AVAX/USDT", "LINK/USDT", "TON/USDT",
 ]
-UNIVERSE_MIN_QUOTE_VOLUME_USD = 20_000_000   # Binance 24h volume; skipped on testnet
+# 24h volume a coin needs on the exchange; skipped on testnet. Binance.US
+# trades ~1% of binance.com's volume: $500k keeps BTC, ETH, SOL and XRP.
+UNIVERSE_MIN_QUOTE_VOLUME_USD = {"binance": 20_000_000, "binanceus": 500_000}[EXCHANGE]
 
 # Per-cycle selection (coin_selection.py): each cycle analyses the anchors
 # (SYMBOLS), every open position, and the top CYCLE_TOP_N universe coins by
@@ -223,14 +239,16 @@ RISK_CEILINGS = {
 # until you set one: /risk spec_budget $20   or   /risk spec_budget 10%
 SPEC_DEFAULT_STOP_PCT     = 0.25        # exit when /spec names none ("nostop" to skip)
 SPEC_STOP_LIMIT_GAP       = 0.03        # STOP_LOSS_LIMIT fallback: limit 3% under trigger
-SPEC_MIN_QUOTE_VOLUME_USD = 1_000_000   # thinner 24h volume → warning in the prompt
+SPEC_MIN_QUOTE_VOLUME_USD = {"binance": 1_000_000,   # thinner 24h volume →
+                             "binanceus": 100_000}[EXCHANGE]  # warning in the prompt
 # Bot-suggested spec trades (spec_suggest.py) — never executed without you.
 SPEC_SUGGEST_MAX_PER_DAY      = 2       # suggestions sent per calendar day
 SPEC_SUGGEST_COOLDOWN_DAYS    = 7       # after you dismiss a coin
 SPEC_SUGGEST_MIN_SCORE        = 70      # Claude research score (verdict must be "buy")
-SPEC_SUGGEST_MIN_VOLUME_USD   = 1_000_000   # Binance 24h volume — HARD filter here
-SPEC_SUGGEST_MIN_AGE_DAYS     = 14      # days of trading history on Binance
-SPEC_SUGGEST_PRICE_MATCH_PCT  = 0.05    # CoinGecko vs Binance price (ticker collisions)
+SPEC_SUGGEST_MIN_VOLUME_USD   = {"binance": 1_000_000,   # exchange 24h volume —
+                                 "binanceus": 250_000}[EXCHANGE]  # HARD filter here
+SPEC_SUGGEST_MIN_AGE_DAYS     = 14      # days of trading history on the exchange
+SPEC_SUGGEST_PRICE_MATCH_PCT  = 0.05    # CoinGecko vs exchange price (ticker collisions)
 SPEC_SUGGEST_BUDGET_SHARE     = 0.40    # proposed size: this share of the budget…
 SPEC_SUGGEST_TP_PCT           = 0.50    # …with this take-profit (stop: SPEC_DEFAULT_STOP_PCT)
 SPEC_SUGGEST_TTL_HOURS        = 12      # buttons stay live this long
@@ -259,7 +277,8 @@ OUTCOME_HORIZON_HOURS = 12
 # One-way execution cost (fee + slippage) subtracted from each trade's
 # decision P&L so win rate / expectancy / Kelly are NET of costs, not gross.
 # Matches the backtester's per-side assumption (0.1% fee + 0.05% slippage).
-DECISION_COST_PCT = 0.15
+# Set it from your own fee tier: Binance.US fees can be higher than 0.1%.
+DECISION_COST_PCT = float(os.getenv("DECISION_COST_PCT", "0.15"))
 
 # Correct/wrong/neutral LABEL threshold, volatility-relative.
 # A fixed ±2% is regime-blind: in a flat, mean-reverting market almost no

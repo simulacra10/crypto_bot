@@ -682,6 +682,10 @@ def get_derivatives(x_api_key: str = Header(None)):
     for symbol, label in [("BTCUSDT", "btc"), ("ETHUSDT", "eth")]:
         data = {"funding_rate": None, "oi": None, "long_short_ratio": None,
                 "long_pct": None, "short_pct": None}
+        if not config.BINANCE_COM_DATA:      # Binance.US: no futures
+            data["pressure"] = "unavailable"
+            result[label] = data
+            continue
         try:
             r = requests.get("https://fapi.binance.com/fapi/v1/premiumIndex",
                              params={"symbol": symbol}, timeout=5)

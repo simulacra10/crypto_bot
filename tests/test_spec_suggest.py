@@ -60,7 +60,7 @@ class Prefilter(StoreCase):
             ({"base": "BTC"}, "core coin"),
             ({"base": "NOPE"}, "no trading Binance"),
             ({"qv": 200_000}, "volume"),
-            ({"age_days": 3}, "days of Binance history"),
+            ({"age_days": 3}, "days of Binance"),
             ({"cg": 0.00002}, "different token"),          # ticker collision
             ({"cg": None}, "different token"),
         ]

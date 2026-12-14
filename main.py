@@ -1447,7 +1447,7 @@ async def _loop():
         if ml_signal.should_retrain():
             logger.info("ML model retraining triggered...")
             try:
-                meta = ml_signal.train_model(exchange)
+                meta = await asyncio.to_thread(ml_signal.train_model, exchange)
                 if "error" not in meta:
                     await notify(
                         f"🤖 *ML Model Retrained*\n"
@@ -1610,7 +1610,7 @@ async def _start_trading() -> str:
 
     mode = "TESTNET" if config.TESTNET else "🔴 LIVE — trades need your approval"
     return (
-        f"✅ Bot started ({mode})\n"
+        f"✅ Bot started on {config.EXCHANGE_NAME} ({mode})\n"
         f"Portfolio: ${baseline_usd:.2f}\n"
         f"Interval: {config.ANALYSIS_INTERVAL_HOURS}h | "
         f"Stop-loss: -{config.STOP_LOSS_PCT:.0%}\n"
@@ -2652,15 +2652,22 @@ def main():
     db.init()
     risk_settings.load()   # /risk overrides survive restarts
     _init_order_tagging()
-    exchange = md.get_exchange()
+    try:
+        exchange = md.get_exchange()
+    except RuntimeError as exc:         # e.g. TESTNET=true on Binance.US
+        logger.error("%s", exc)
+        sys.exit(1)
 
     logger.info(
-        "Exchange: Binance %s | Symbol: %s | Interval: %dh",
-        "TESTNET" if config.TESTNET else "LIVE",
+        "Exchange: %s %s | Symbol: %s | Interval: %dh",
+        config.EXCHANGE_NAME, "TESTNET" if config.TESTNET else "LIVE",
         config.SYMBOL, config.ANALYSIS_INTERVAL_HOURS,
     )
     if not config.TESTNET:
         logger.warning("LIVE MODE — every buy/sell will require Telegram confirmation")
+    if not config.BINANCE_COM_DATA:
+        logger.info("%s: no futures data (funding, open interest, liquidations) "
+                    "or binance.com whale/flow reads — shown as N/A", config.EXCHANGE_NAME)
     if config.GRID_REQUESTED and not config.GRID_ENABLED:
         logger.warning("GRID_ENABLED ignored: grid orders skip approval, so they run on "
                        "testnet only")
